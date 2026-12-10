@@ -1,0 +1,27 @@
+[Unit]
+Description=health-sources: start GitHub Actions workflow %i via workflow_dispatch (cron is only a fallback)
+Wants=network-online.target
+After=network-online.target
+# %i = 工作流文件名：gh-dispatch@fetch-blocked.yml.service、gh-dispatch@ghs-site.yml.service。
+# 两个工作流都声明了 workflow_dispatch 输入 reason；hs-alert.yml 走 hs-alert@.service，不用本单元。
+OnFailure=hs-alert@%n.service
+
+[Service]
+Type=oneshot
+User=health-sources
+Group=health-sources
+# 令牌 root 0600（fine-grained PAT，仅本仓库 Actions: Read and write），由 systemd 交给进程，不进环境变量
+LoadCredential=github-dispatch.token:/etc/health-sources/github-dispatch.token
+# 去抖状态（同一工作流 10 分钟内只派发一次）：/var/lib/gh-dispatch，与 hs-alert@.service 共用
+StateDirectory=gh-dispatch
+ExecStart=/opt/health-sources/deploy/gh-dispatch %i reason=server
+TimeoutStartSec=5min
+MemoryMax=50M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

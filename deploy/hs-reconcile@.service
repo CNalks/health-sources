@@ -1,7 +1,9 @@
 [Unit]
-Description=health-sources: weekly reconcile with subscriber %i (id + content_hash manifest)
+Description=health-sources: weekly reconcile with subscriber %i (reconcile v2: capabilities + idRange parts + manifestAsOf)
 Wants=network-online.target
-After=network-online.target
+# X-02：对账不能与采集 / 增量推送交叠（同时排队时排在它们后面）；并发时由 manifestAsOf 兜底（订阅方不删比它新的条目）
+After=network-online.target health-sources.service hs-push@%i.service
+OnFailure=hs-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -9,18 +11,19 @@ User=health-sources
 Group=health-sources
 WorkingDirectory=/opt/health-sources
 LoadCredential=%i.secret:/etc/health-sources/subscribers/%i.secret
+# 退出码非 0：某片失败，或订阅方不支持 reconcile.idRange 且清单放不进一个请求（不发，D1）
 ExecStart=/opt/health-sources/.venv/bin/python -m health_sources --data-dir /var/lib/health-sources push --subscriber %i --config-dir /etc/health-sources/subscribers --reconcile
 MemoryMax=100M
 MemorySwapMax=0
 CPUQuota=30%
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=10min
+TimeoutStartSec=20min
+ReadOnlyPaths=/var/lib/health-sources /etc/health-sources
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=/var/lib/health-sources /etc/health-sources
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

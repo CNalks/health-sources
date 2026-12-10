@@ -12,14 +12,13 @@ paho.org 按出口 IP 拦截机房地址（阿里云、多数国内/海外云主
 from __future__ import annotations
 
 import html
-import json
 import os
 import re
 import time
 from pathlib import Path
 
 from ..util import parse_iso
-from .base import make_record
+from .base import from_inbox, make_record
 
 ORIGIN = "https://www.paho.org"
 # 列表项：<time datetime="2026-10-20T13:35:52-04:00">…</time> … views-field-title … <a href="/en/documents/…">标题</a>
@@ -37,10 +36,13 @@ META_DESC_RE = re.compile(
 )
 
 
-def _page_summary(http, url: str, max_chars: int = 400) -> str | None:
-    """直连详情页时取 meta description；失败返回 None，不造文。"""
+def _page_summary(http, url: str, max_chars: int = 400, timeout: float = 15) -> str | None:
+    """直连详情页时取 meta description；失败返回 None，不造文。
+    只请求一次、超时更短（有 get_once 时）：摘要可有可无，不能拖垮整个 Actions 任务（12-04 Run #42 超时被取消）。"""
     try:
-        html_text = http.get(url).content.decode("utf-8", "replace")
+        getter = getattr(http, "get_once", None)
+        resp = getter(url, timeout=timeout) if getter else http.get(url)
+        html_text = resp.content.decode("utf-8", "replace")
     except Exception:
         return None
     m = META_DESC_RE.search(html_text)
@@ -53,19 +55,23 @@ def _page_summary(http, url: str, max_chars: int = 400) -> str | None:
     return text[:max_chars]
 
 
-def _fill_summaries(records: list[dict], http, cfg: dict) -> None:
+def _fill_summaries(records: list[dict], http, cfg: dict, clock=time.monotonic) -> None:
     if not cfg.get("fetch_summaries", True):
         return
     delay = float(cfg.get("summary_delay_seconds", 0.4))
+    budget = float(cfg.get("summary_max_seconds", 120))   # 整个摘要步骤的时间预算，超了就停（条目照常输出）
+    started = clock()
     for rec in records:
         if rec.get("summary"):
             continue
+        if clock() - started > budget:
+            cfg.setdefault("_warnings", []).append(f"summary fetch stopped after {budget:.0f}s budget")
+            break
         s = _page_summary(http, rec["url"])
         if s:
             rec["summary"] = s
         if delay:
             time.sleep(delay)
-
 
 
 def parse(payload: bytes, cfg: dict, fetched_at: str) -> list[dict]:
@@ -90,22 +96,7 @@ def parse(payload: bytes, cfg: dict, fetched_at: str) -> list[dict]:
 
 
 def _from_inbox(path: Path, cfg: dict) -> list[dict]:
-    age_h = (time.time() - path.stat().st_mtime) / 3600
-    max_age = float(cfg.get("inbox_max_age_hours", 72))
-    if age_h > max_age:
-        raise RuntimeError(f"inbox {path.name} is {age_h:.0f} h old (> {max_age:.0f} h); last push from Actions missing")
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        rec = json.loads(line)
-        if rec.get("source") != cfg["id"]:
-            raise ValueError(f"inbox record from source {rec.get('source')!r}, expected {cfg['id']!r}")
-        out.append(rec)
-    if not out:
-        raise RuntimeError(f"inbox {path.name} is empty")
-    return out
+    return from_inbox(path, cfg)
 
 
 def fetch(cfg: dict, http, fetched_at: str) -> list[dict]:

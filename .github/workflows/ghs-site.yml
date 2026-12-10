@@ -7,19 +7,36 @@ name: GHS site build & deploy + freshness monitor
 #
 # Private code safety (this repository is public, the GHS repository is private):
 #   - GHS is checked out with a read-only deploy key that only opens that one repository;
-#   - triggers are schedule / manual only (no pull_request), so forks never get the secrets;
+#   - triggers are schedule / manual / server workflow_dispatch only (no pull_request), so forks never get the secrets;
 #   - build output is withheld from the public log (only counts are printed); no artifacts, no caches;
 #   - what leaves the runner is the built site, which is public anyway.
-# A failed run (build, install, or a stale/error source in freshness.json) e-mails the repository owner.
+# A failed run (build, install, or an alerting source / stale freshness.json) e-mails the repository owner.
+#
+# Triggering (audit/DECISIONS.md D4): GitHub delays `schedule` runs by 9 h (median, Dec 2026) and sometimes drops a day,
+# so the server starts this workflow itself right after a GHS data refresh succeeded:
+#   ghs-events-refresh / ghs-pipeline-refresh --OnSuccess--> gh-dispatch@ghs-site.yml.service (health-sources deploy/)
+# The cron stays as a fallback and as a dead-man check; a dispatched run with unchanged code + data skips the build
+# ("Decide whether a rebuild is needed"), the monitor job always runs.
+# SSH to the server retries connection failures (exit 255) only, via .github/scripts/intake-ssh.sh (Run #56 failed on
+# one 30 s timeout); ghs-site-install's own failures (validation / smoke test / rollback) are never retried.
+#
+# Monitor (D5): GHS pipeline/freshness.py is the only implementation of the freshness rules. This job no longer has a
+# third copy of them: it reads the live freshness.json and fails when generated_at is older than 30 h or any item has
+# alert == true. Items that are stale but not alerting (single failed collection inside the tolerance window, silent
+# sources, ...) are printed as notices only.
 on:
   schedule:
-    - cron: "40 5 * * *"   # daily 13:40 Asia/Shanghai: after hs 11:00, events 11:30, pipeline Mon/Thu 12:00
+    - cron: "40 7 * * *"   # fallback / dead-man: 15:40 Asia/Shanghai nominal (real start is often hours later)
   workflow_dispatch:
     inputs:
       force:
         description: "Rebuild even if code and data are unchanged"
         type: boolean
         default: false
+      reason:
+        description: "Who asked for this run (the server sends 'server')"
+        type: string
+        default: manual
 
 permissions:
   contents: read
@@ -30,14 +47,28 @@ concurrency:
 
 env:
   SITE: https://www.cnalks.cn/ai4health/global
+  FRESHNESS_MAX_AGE_HOURS: "30"   # freshness.json is rewritten by the daily 11:30 events refresh
 
 jobs:
   site:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
+      - name: Trigger
+        env:
+          EVENT: ${{ github.event_name }}
+          REASON: ${{ inputs.reason }}
+        run: echo "event=$EVENT reason=${REASON:-schedule}"
+
+      - name: Checkout this repository (helper scripts only)
+        uses: actions/checkout@v5
+        with:
+          path: hs
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Checkout GHS (private, read-only deploy key)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: CNalks/ai4health-global
           ssh-key: ${{ secrets.GHS_DEPLOY_KEY }}
@@ -53,30 +84,32 @@ jobs:
           printf '%s\n' "$KEY" > ~/.ssh/intake && chmod 600 ~/.ssh/intake
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
 
-      - name: Pull the live data snapshot
+      - name: Pull the live data snapshot (retries on connection failure)
         env:
           HOST: ${{ secrets.HS_INTAKE_HOST }}
           PORT: ${{ secrets.HS_INTAKE_PORT }}
         run: |
           set -euo pipefail
-          ssh -q -i ~/.ssh/intake -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 \
-              "hs-intake@$HOST" ghs-data > data.tgz
+          bash hs/.github/scripts/intake-ssh.sh ghs-data --out data.tgz
+          gzip -t data.tgz
           rm -rf ghs/public/data && mkdir -p ghs/public/data && tar -xzf data.tgz -C ghs/public/data
           python3 ghs/pipeline/site_schema.py ghs/public/data
 
       - name: Decide whether a rebuild is needed
         id: plan
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           commit=$(git -C ghs rev-parse HEAD)
           data=$(cd ghs/public/data && find . -type f ! -name freshness.json -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
-          live=$(curl -sf --max-time 60 "$SITE/build.json" || echo '{}')
+          live=$(curl -sf --retry 3 --retry-all-errors --retry-delay 10 --max-time 60 "$SITE/build.json" || echo '{}')
           same=$(python3 -c "import json,sys;b=json.loads(sys.argv[1]);print(int(b.get('commit')==sys.argv[2] and b.get('data')==sys.argv[3]))" "$live" "$commit" "$data")
           echo "commit=$commit" >> "$GITHUB_OUTPUT"; echo "data=$data" >> "$GITHUB_OUTPUT"
-          if [ "$same" = 1 ] && [ "${{ inputs.force }}" != "true" ]; then echo "build=no" >> "$GITHUB_OUTPUT"; echo "site already current (commit ${commit:0:7}, data $data)";
+          if [ "$same" = 1 ] && [ "${FORCE:-false}" != "true" ]; then echo "build=no" >> "$GITHUB_OUTPUT"; echo "site already current (commit ${commit:0:7}, data $data)";
           else echo "build=yes" >> "$GITHUB_OUTPUT"; echo "rebuild: commit ${commit:0:7}, data $data"; fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         if: steps.plan.outputs.build == 'yes'
         with:
           node-version: 22
@@ -104,44 +137,53 @@ jobs:
           HOST: ${{ secrets.HS_INTAKE_HOST }}
           PORT: ${{ secrets.HS_INTAKE_PORT }}
         run: |
-          ssh -q -i ~/.ssh/intake -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 \
-              "hs-intake@$HOST" ghs-site < site.tgz
+          # Retry only on connection failure (ssh exit 255). Any other exit code comes from ghs-site-install itself
+          # (validation / smoke test / lock busy) and must not be repeated blindly.
+          bash hs/.github/scripts/intake-ssh.sh ghs-site --in site.tgz
 
       - name: Clean up
         if: always()
-        run: rm -rf ghs site.tgz data.tgz ~/.ssh/intake
+        run: rm -rf hs ghs site.tgz data.tgz ~/.ssh/intake
 
   monitor:
     needs: site
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Source freshness (fails -> owner e-mail)
+      - name: Source freshness from the live freshness.json (fails -> owner e-mail)
         run: |
           set -euo pipefail
-          curl -sf --max-time 60 "$SITE/data/freshness.json" -o f.json
+          curl -sf --retry 3 --retry-all-errors --retry-delay 20 --max-time 60 "$SITE/data/freshness.json" -o f.json
           python3 - <<'PY'
-          import datetime as dt, json, sys
-          doc = json.load(open("f.json")); now = dt.datetime.now(dt.timezone.utc)
-          def p(s):
-              if not s: return None
-              d = dt.datetime.fromisoformat(s.replace("Z", "+00:00")); return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
-          def status(i):   # same rule as GHS pipeline/freshness.py and the /sources/ page
-              if i.get("state") == "error" or not i.get("last_success"): return "error"
-              if (now - p(i["last_success"])).total_seconds() > i["max_age_days"] * 86400: return "stale"
-              if i.get("state") == "stale": return "stale"
-              per = p(i.get("latest_period"))
-              if i.get("max_lag_days") is not None and per and (now - per).total_seconds() > i["max_lag_days"] * 86400: return "stale"
-              return "ok"
-          gen = p(doc["generated_at"])
-          bad = [(status(i), i) for i in doc["items"] if status(i) != "ok"]
-          for st, i in bad:
-              print(f"::warning::{st}: {i['label']} ({i['id']}) last_success={i['last_success']} latest_period={i.get('latest_period')}")
-          print(f"freshness.json generated {doc['generated_at']}; {len(doc['items'])} sources, {len(bad)} not ok")
-          if (now - gen).total_seconds() > 2 * 86400:
-              print("::error::freshness.json itself is older than 2 days (server refresh jobs not running?)"); sys.exit(1)
-          sys.exit(1 if bad else 0)
+          import datetime as dt, json, os, sys
+          doc = json.load(open("f.json"))
+          now = dt.datetime.now(dt.timezone.utc)
+          max_age_h = float(os.environ.get("FRESHNESS_MAX_AGE_HOURS", "30"))
+          def parse(s):
+              try:
+                  d = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+          items = doc.get("items") or []
+          alerting = [i for i in items if i.get("alert") is True]
+          for i in items:
+              if i.get("alert") is True:
+                  kind = "error"
+              elif i.get("status") not in (None, "ok") or i.get("reason"):
+                  kind = "notice"
+              else:
+                  continue
+              print(f"::{kind}::{i.get('status') or i.get('state')} reason={i.get('reason')} alert={i.get('alert')}: {i.get('label')} ({i.get('id')}) "
+                    f"last_success={i.get('last_success')} latest_period={i.get('latest_period')}")
+          if items and not any("alert" in i for i in items):
+              print("::warning::freshness.json has no 'alert' fields yet (GHS pipeline/freshness.py D5 not deployed?)")
+          print(f"freshness.json generated {doc.get('generated_at')}; {len(items)} sources, {len(alerting)} alerting")
+          gen = parse(doc.get("generated_at"))
+          if gen is None or (now - gen).total_seconds() > max_age_h * 3600:
+              print(f"::error::freshness.json is older than {max_age_h:.0f} h (server refresh jobs not running?)"); sys.exit(1)
+          sys.exit(1 if alerting else 0)
           PY
       - name: Site build did not succeed
         if: needs.site.result != 'success'

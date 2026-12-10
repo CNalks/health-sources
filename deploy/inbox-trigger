@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# health-sources-inbox.service 调用（DECISIONS.md D4）：收件箱新文件落地后启动一次 health-sources.service。
+#   1. 11:00 主任务前 15 分钟内（10:45–11:00）不另起：主任务会读到收件箱；
+#   2. health-sources.service 正在运行：等它结束（不并发；它的 ExecStart 另有 flock 互斥）；
+#   3. 最近一次运行的开始时间已晚于最新投递：那次已读到，不重复跑；
+#   4. 否则 systemctl start --no-block health-sources.service（成功后照常 OnSuccess 推送 / 刷新 GHS）。
+set -euo pipefail
+INBOX=${HS_INBOX_DIR:-/var/lib/health-sources/inbox}
+UNIT=${HS_RUN_UNIT:-health-sources.service}
+MAIN_HHMM=${HS_MAIN_RUN_AT:-1100}
+QUIET_MIN=${HS_INBOX_QUIET_MINUTES:-15}
+
+newest=0
+for f in "$INBOX/paho.jsonl" "$INBOX/tw_cdc.jsonl"; do
+  [ -f "$f" ] || continue
+  m=$(stat -c %Y "$f")
+  if [ "$m" -gt "$newest" ]; then newest=$m; fi
+done
+if [ "$newest" -eq 0 ]; then echo "inbox-trigger: no inbox files"; exit 0; fi
+
+hm=$(TZ=Asia/Shanghai date +%H%M)
+now_min=$((10#${hm:0:2} * 60 + 10#${hm:2:2}))
+main_min=$((10#${MAIN_HHMM:0:2} * 60 + 10#${MAIN_HHMM:2:2}))
+if [ "$now_min" -ge $((main_min - QUIET_MIN)) ] && [ "$now_min" -lt "$main_min" ]; then
+  echo "inbox-trigger: within ${QUIET_MIN} min before the ${MAIN_HHMM} run; that run reads the inbox"
+  exit 0
+fi
+
+for _ in $(seq 1 240); do                     # 最多等 40 分钟
+  state=$(systemctl show -p ActiveState --value "$UNIT" || echo unknown)
+  case "$state" in
+    activating|deactivating|reloading|refreshing) sleep 10 ;;
+    *) break ;;
+  esac
+done
+
+started=$(systemctl show -p ExecMainStartTimestamp --value --timestamp=unix "$UNIT" 2>/dev/null || true)
+started=${started#@}
+if [[ "$started" =~ ^[0-9]+$ ]] && [ "$started" -gt "$newest" ]; then
+  echo "inbox-trigger: $UNIT already started after the latest delivery; nothing to do"
+  exit 0
+fi
+
+echo "inbox-trigger: starting $UNIT (inbox delivered at $(date -u -d "@$newest" +%FT%TZ))"
+exec systemctl start --no-block "$UNIT"

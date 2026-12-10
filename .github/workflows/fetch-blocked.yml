@@ -2,16 +2,29 @@ name: Fetch sources blocked from the server
 
 # paho.org (and sometimes data.cdc.gov) refuse requests from cloud-server IPs; GitHub-hosted runners get through.
 #   - PAHO epidemiological alerts: hs `paho` adapter (collect = fetch + schema validation, no database) -> server inbox;
-#     the server's daily hs run (11:00 Asia/Shanghai) reads the inbox like any other source.
+#     the server ingests a new inbox file right away (deploy/health-sources-inbox.path -> health-sources.service)
+#     and again in its daily run (11:00 Asia/Shanghai).
 #   - Taiwan CDC English news RSS: same inbox pattern (Aliyun cannot reach cdc.gov.tw).
 #   - US CDC NNDSS weekly CSV: NOT an hs record (time series stay out of hs); passed through to the GHS pipeline's
-#     raw cache, ahead of its Monday 12:00 run.
+#     raw cache, ahead of its Mon/Thu 12:00 run.
 # Delivery: one restricted SSH key whose server side only runs a receiver script (validate + atomic replace).
 # Host, port, key and known_hosts live in repository secrets; logs show counts only.
+#
+# Triggering (audit/DECISIONS.md D4): GitHub's `schedule` started this job 8.5 h late on median (Nov-Dec 2026, max 22 h)
+# and skipped whole days, i.e. almost always after the 11:00 hs run. The server now dispatches it at 09:50
+# Asia/Shanghai (deploy/fetch-blocked-dispatch.timer -> gh-dispatch@fetch-blocked.yml.service, workflow_dispatch).
+# The cron stays as a fallback and skips itself when a dispatched run already succeeded today (Beijing date).
+# Each source has its own step timeout and is delivered right after it is fetched: one slow source can no longer run
+# the whole job into its timeout and lose the deliveries of the others (Run #42, 2026-12-04, cancelled at 10 min).
 on:
   schedule:
-    - cron: "30 2 * * *"   # daily 10:30 Asia/Shanghai, before the hs run (11:00) and GHS Monday refresh (12:00)
+    - cron: "30 1 * * *"   # fallback: 09:30 Asia/Shanghai nominal (real start is usually hours later)
   workflow_dispatch:
+    inputs:
+      reason:
+        description: "Who asked for this run (the server sends 'server')"
+        type: string
+        default: manual
 
 permissions:
   contents: read
@@ -21,39 +34,99 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  fetch:
+  gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip the cron fallback if a dispatched run already succeeded today
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REASON: ${{ inputs.reason }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          echo "event=$EVENT reason=${REASON:-schedule}"
+          skip=false
+          if [ "$EVENT" = schedule ]; then
+            since=$(date -u -d "$(TZ=Asia/Shanghai date +%F) 00:00 +0800" +%Y-%m-%dT%H:%M:%SZ)
+            n=$(gh api -X GET "repos/$REPO/actions/workflows/fetch-blocked.yml/runs" \
+                  -f event=workflow_dispatch -f status=success -f "created=>=$since" --jq '.total_count' 2>/dev/null || echo 0)
+            if [ "${n:-0}" -gt 0 ] 2>/dev/null; then skip=true; echo "a dispatched run already succeeded since $since; skipping"; fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-python@v5
+  fetch:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      HOST: ${{ secrets.HS_INTAKE_HOST }}
+      PORT: ${{ secrets.HS_INTAKE_PORT }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - run: pip install -r requirements.txt
 
+      - name: SSH setup
+        env:
+          KEY: ${{ secrets.HS_INTAKE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.HS_INTAKE_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/intake && chmod 600 ~/.ssh/intake
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
       - name: PAHO alerts (hs paho adapter)
         id: paho
         continue-on-error: true
+        timeout-minutes: 8
         env:
           HS_DIRECT_FETCH: "1"
         run: python -m health_sources collect --only paho --out out/paho.jsonl --min-records 5
 
+      - name: Deliver PAHO
+        id: paho_send
+        if: steps.paho.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: bash .github/scripts/intake-ssh.sh paho --in out/paho.jsonl
+
       - name: Taiwan CDC English news (hs tw_cdc adapter)
         id: tw_cdc
         continue-on-error: true
+        timeout-minutes: 4
         env:
           HS_DIRECT_FETCH: "1"
         run: python -m health_sources collect --only tw_cdc --out out/tw_cdc.jsonl --min-records 3
 
+      - name: Deliver TW CDC
+        id: tw_cdc_send
+        if: steps.tw_cdc.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: bash .github/scripts/intake-ssh.sh tw_cdc --in out/tw_cdc.jsonl
+
       - name: NNDSS weekly CSV (US residents, same query as the GHS pipeline)
         id: nndss
         continue-on-error: true
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           url='https://data.cdc.gov/resource/x9gk-5huc.csv?$where=upper(location2)%20in%20(%27US%20RESIDENTS%27,%27U.S.%20RESIDENTS%27)&$limit=500000'
-          curl -sSf --retry 2 --max-time 180 -A "health-sources/0.4 (+https://github.com/CNalks/health-sources)" -o out/cdc_nndss_us.csv "$url"
+          curl -sSf --retry 2 --retry-all-errors --max-time 180 -A "health-sources/0.4 (+https://github.com/CNalks/health-sources)" -o out/cdc_nndss_us.csv "$url"
           head -1 out/cdc_nndss_us.csv | grep -q '"states","year","week","label","m1"'
           python - <<'PY'
           import csv
@@ -63,31 +136,22 @@ jobs:
           print(f"nndss rows={len(rows)} latest={y}-W{w:02d}")
           PY
 
-      - name: Deliver to server
-        if: steps.paho.outcome == 'success' || steps.tw_cdc.outcome == 'success' || steps.nndss.outcome == 'success'
-        env:
-          KEY: ${{ secrets.HS_INTAKE_SSH_KEY }}
-          HOST: ${{ secrets.HS_INTAKE_HOST }}
-          PORT: ${{ secrets.HS_INTAKE_PORT }}
-          KNOWN_HOSTS: ${{ secrets.HS_INTAKE_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/intake && chmod 600 ~/.ssh/intake
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          send() {  # $1 = target name understood by the receiver, $2 = file
-            ssh -q -i ~/.ssh/intake -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 \
-                "hs-intake@$HOST" "$1" < "$2"
-          }
-          rc=0
-          if [ "${{ steps.paho.outcome }}" = success ]; then send paho out/paho.jsonl || rc=1; fi
-          if [ "${{ steps.tw_cdc.outcome }}" = success ]; then send tw_cdc out/tw_cdc.jsonl || rc=1; fi
-          if [ "${{ steps.nndss.outcome }}" = success ]; then send nndss out/cdc_nndss_us.csv || rc=1; fi
-          rm -f ~/.ssh/intake
-          exit $rc
+      - name: Deliver NNDSS
+        id: nndss_send
+        if: steps.nndss.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: bash .github/scripts/intake-ssh.sh nndss --in out/cdc_nndss_us.csv
 
-      - name: Fail the run if a source failed
-        if: steps.paho.outcome != 'success' || steps.tw_cdc.outcome != 'success' || steps.nndss.outcome != 'success'
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/intake
+
+      - name: Fail the run if a source or a delivery failed (owner e-mail)
+        if: >-
+          steps.paho.outcome != 'success' || steps.tw_cdc.outcome != 'success' || steps.nndss.outcome != 'success' ||
+          steps.paho_send.outcome != 'success' || steps.tw_cdc_send.outcome != 'success' || steps.nndss_send.outcome != 'success'
         run: |
-          echo "paho=${{ steps.paho.outcome }} tw_cdc=${{ steps.tw_cdc.outcome }} nndss=${{ steps.nndss.outcome }}"
+          echo "fetch: paho=${{ steps.paho.outcome }} tw_cdc=${{ steps.tw_cdc.outcome }} nndss=${{ steps.nndss.outcome }}"
+          echo "deliver: paho=${{ steps.paho_send.outcome }} tw_cdc=${{ steps.tw_cdc_send.outcome }} nndss=${{ steps.nndss_send.outcome }}"
           exit 1

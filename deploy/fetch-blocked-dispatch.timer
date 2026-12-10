@@ -1,0 +1,12 @@
+[Unit]
+Description=Dispatch fetch-blocked.yml at 09:50 Beijing time (PAHO / TW CDC inbox + NNDSS before the 11:00 hs run)
+
+# GitHub 的 schedule 触发实测中位延迟 8.5 小时（最大 22 小时，runtime-evidence 2026-12-10）；workflow_dispatch 通常几分钟内开跑。
+# 09:50 给 Actions 留 70 分钟在 11:00 前送达收件箱；送达后 health-sources-inbox.path 立即入库。工作流里的 cron 只作兜底。
+[Timer]
+OnCalendar=*-*-* 09:50:00 Asia/Shanghai
+Persistent=true
+Unit=gh-dispatch@fetch-blocked.yml.service
+
+[Install]
+WantedBy=timers.target

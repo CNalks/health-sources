@@ -1,0 +1,15 @@
+[Unit]
+Description=health-sources: a new PAHO / TW CDC inbox file arrived from GitHub Actions -> run health-sources once
+
+# 原来收件箱只被每天 11:00 的运行读取，而 fetch-blocked.yml 的 cron 实际中位晚 8.5 小时，数据总是晚一天进 hs（X-08 / HS-05）。
+# hs-intake 用 os.replace 原子替换文件（IN_MOVED_TO），PathChanged 能看到；写 *.prev 不触发（文件名不同）。
+# 触发 health-sources-inbox.service：合并相隔几十秒的多次投递、避开 11:00 主任务前 15 分钟、不与正在跑的采集并发，
+# 然后启动一次 health-sources.service（见 deploy/inbox-trigger）。
+# 不要在这里设很小的 TriggerLimitBurst：超限会让 path 单元进入 failed 状态、从此不再监视。
+[Path]
+PathChanged=/var/lib/health-sources/inbox/paho.jsonl
+PathChanged=/var/lib/health-sources/inbox/tw_cdc.jsonl
+Unit=health-sources-inbox.service
+
+[Install]
+WantedBy=paths.target

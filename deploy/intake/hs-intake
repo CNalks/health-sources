@@ -9,6 +9,9 @@ The client runs `ssh hs-intake@host <target> < file`. Only these targets exist; 
   tw_cdc     stdin JSONL  -> /var/lib/health-sources/inbox/tw_cdc.jsonl          (validated, atomic, .prev kept)
   nndss      stdin CSV    -> /var/lib/ghs-pipeline/raw/cdc_nndss_us.csv          (validated, atomic, .prev kept)
   ghs-data   stdout       <- tar.gz of the public GHS site data (/var/www/ai4health/global/data, already public)
+  hs-status  stdout       <- compact hs health summary for .github/workflows/hs-watchdog.yml (dead-man switch):
+             generated_at + per-source last_status / last_success_at / last_attempt_at / last_count / latest
+             (no error texts, no paths, nothing secret; the repository and its logs are public)
   ghs-site   stdin tar.gz -> /var/lib/ghs-site/incoming/site.tgz, then `sudo -n /usr/local/sbin/ghs-site-install`
              (root-owned, no arguments: safe-extract, validate, swap, smoke test, auto-rollback, retention)
 Nothing else on the server is reachable with this key (no shell, pty, forwarding).
@@ -105,8 +108,32 @@ def ghs_site():
     sys.exit(r.returncode)
 
 
+HS_STATUS = "/var/lib/health-sources/status.json"
+
+
+def hs_status():
+    """Print a reduced status.json. A missing / unreadable file is reported as such (the watchdog fails on it)."""
+    try:
+        with open(HS_STATUS, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": f"status.json unavailable: {type(exc).__name__}"}))
+        return
+    keep = ("last_status", "last_success_at", "last_attempt_at", "last_count")
+    runs = st.get("runs") if isinstance(st.get("runs"), dict) else {}
+    sources = st.get("sources") if isinstance(st.get("sources"), dict) else {}
+    out = {
+        "generated_at": st.get("generated_at"),
+        "runs": {sid: {k: r.get(k) for k in keep} for sid, r in runs.items() if isinstance(r, dict)},
+        "latest": {sid: (s or {}).get("latest_published_at") for sid, s in sources.items()},
+    }
+    print(json.dumps(out, sort_keys=True))
+
+
 def main():
     target = (os.environ.get("SSH_ORIGINAL_COMMAND") or "").strip()
+    if target == "hs-status":
+        return hs_status()
     if target == "ghs-data":
         return ghs_data()
     if target == "ghs-site":

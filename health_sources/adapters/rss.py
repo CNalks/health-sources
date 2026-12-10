@@ -1,16 +1,14 @@
 """通用 RSS/Atom/RDF 适配器：Eurosurveillance、EID、ECDC、PLOS NTDs、CDC Weekly；亦可 inbox（如台 CDC）。"""
 from __future__ import annotations
 
-import json
 import os
 import re
-import time
 from pathlib import Path
 
 import feedparser
 
 from ..util import doi_from_url, normalize_doi, struct_time_to_iso
-from .base import make_record
+from .base import from_inbox, make_record
 
 
 def _summary(entry) -> str | None:
@@ -45,6 +43,10 @@ def parse(payload: bytes, cfg: dict, fetched_at: str, feed_category: str | None 
     feed = feedparser.parse(payload)
     if feed.bozo and not feed.entries:
         raise ValueError(f"feed parse error: {feed.bozo_exception!r}")
+    if not feed.entries and not feed.get("version"):
+        # 合法的空 feed（如 CDC HAN 常年无新条目）feedparser 能认出版本（rss20 / atom10 / rss10）；
+        # 认不出版本又没有条目 = 返回的不是 feed（200 的维护页 / WAF 页面 / 空响应），不能当「空 feed 成功」
+        raise ValueError("response is not an RSS/Atom/RDF feed (no entries, unknown format)")
     records = []
     for entry in feed.entries[: cfg.get("max_items", 50)]:
         url = entry.get("link") or entry.get("id")
@@ -79,22 +81,7 @@ def parse(payload: bytes, cfg: dict, fetched_at: str, feed_category: str | None 
 
 
 def _from_inbox(path: Path, cfg: dict) -> list[dict]:
-    age_h = (time.time() - path.stat().st_mtime) / 3600
-    max_age = float(cfg.get("inbox_max_age_hours", 72))
-    if age_h > max_age:
-        raise RuntimeError(f"inbox {path.name} is {age_h:.0f} h old (> {max_age:.0f} h); last push from Actions missing")
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        rec = json.loads(line)
-        if rec.get("source") != cfg["id"]:
-            raise ValueError(f"inbox record from source {rec.get('source')!r}, expected {cfg['id']!r}")
-        out.append(rec)
-    if not out:
-        raise RuntimeError(f"inbox {path.name} is empty")
-    return out
+    return from_inbox(path, cfg)
 
 
 def fetch(cfg: dict, http, fetched_at: str) -> list[dict]:

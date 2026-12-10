@@ -1,0 +1,24 @@
+[Unit]
+Description=health-sources: report failure of %i to GitHub (workflow_dispatch hs-alert.yml -> ops-alert issue + owner e-mail)
+Wants=network-online.target
+After=network-online.target
+# 被各单元 OnFailure=hs-alert@%n.service 拉起（%i = 失败单元的全名）。本单元自己没有 OnFailure，不会递归。
+
+[Service]
+Type=oneshot
+User=health-sources
+Group=health-sources
+LoadCredential=github-dispatch.token:/etc/health-sources/github-dispatch.token
+StateDirectory=gh-dispatch
+# systemd 会给 OnFailure= 拉起的单元传 MONITOR_SERVICE_RESULT / MONITOR_EXIT_CODE / MONITOR_EXIT_STATUS（v251+）
+ExecStart=/opt/health-sources/deploy/notify/hs-notify alert %i
+TimeoutStartSec=5min
+MemoryMax=50M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

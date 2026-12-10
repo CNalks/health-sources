@@ -1,0 +1,72 @@
+name: Server alert (hs-alert)
+
+# The server's systemd units call deploy/notify/hs-notify from OnFailure=hs-alert@%n.service, which dispatches this
+# workflow through deploy/gh-dispatch (workflow_dispatch; token: fine-grained PAT, Actions read/write on this repo only).
+# This run records the alert on one open issue (label ops-alert) with GITHUB_TOKEN and then FAILS on purpose, so GitHub
+# e-mails the repository owner. The inputs only carry a unit name and systemd result codes; they are validated before
+# use and never interpolated into the shell script (they arrive via env).
+on:
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: "Failed systemd unit (e.g. health-sources.service)"
+        type: string
+        required: true
+      result:
+        description: "MONITOR_SERVICE_RESULT"
+        type: string
+        default: ""
+      exit_code:
+        description: "MONITOR_EXIT_CODE"
+        type: string
+        default: ""
+      exit_status:
+        description: "MONITOR_EXIT_STATUS"
+        type: string
+        default: ""
+      at:
+        description: "UTC time of the failure report"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hs-alert
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Record the alert and fail
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          UNIT: ${{ inputs.unit }}
+          RESULT: ${{ inputs.result }}
+          EXIT_CODE: ${{ inputs.exit_code }}
+          EXIT_STATUS: ${{ inputs.exit_status }}
+          AT: ${{ inputs.at }}
+        run: |
+          set -uo pipefail
+          ok() { printf '%s' "$1" | grep -Eq "$2"; }
+          ok "$UNIT" '^[A-Za-z0-9@._:-]{1,100}$' || UNIT=invalid
+          ok "$RESULT" '^[A-Za-z0-9_.-]{0,40}$' || RESULT=invalid
+          ok "$EXIT_CODE" '^[A-Za-z0-9_.-]{0,40}$' || EXIT_CODE=invalid
+          ok "$EXIT_STATUS" '^[A-Za-z0-9_.-]{0,40}$' || EXIT_STATUS=invalid
+          ok "$AT" '^[0-9T:+.Z-]{0,40}$' || AT=invalid
+          line="${AT:-$(date -u +%FT%TZ)} unit=$UNIT result=${RESULT:-?} exit=${EXIT_CODE:-?}/${EXIT_STATUS:-?}"
+          echo "::error::server unit failed: $line"
+          gh label create ops-alert --repo "$REPO" --color B60205 --description "server-side failure" 2>/dev/null || true
+          num=$(gh issue list --repo "$REPO" --label ops-alert --state open --limit 1 --json number --jq '.[0].number // empty' || true)
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$REPO" --body "$line" || true
+          else
+            gh issue create --repo "$REPO" --label ops-alert --title "Server alert: health-sources unit failure" \
+              --body "$line"$'\n\n'"Check on the server: journalctl -u $UNIT -n 100. Close this issue once resolved." || true
+          fi
+          exit 1
