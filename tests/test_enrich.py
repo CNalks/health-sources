@@ -248,7 +248,9 @@ class RunnerIntegrationTests(unittest.TestCase):
             orig = runner.Http
             runner.Http = lambda *a, **k: feed_http
             try:
-                results = runner.run(cfg_path, d, enrich_http=epmc)
+                # 固定「当前时间」：fixture 的发布日期在 2026-10，用真实日期会超出 enrich 30 天窗口、
+                # latest.jsonl 30 天窗口（2026-12-10 在 Codespace 上实测 epmc.queries 变成 0）
+                results = runner.run(cfg_path, d, enrich_http=epmc, now=NOW)
             finally:
                 runner.Http = orig
             self.assertTrue(results[0]["ok"])

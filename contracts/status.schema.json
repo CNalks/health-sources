@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/CNalks/health-sources/contracts/status.schema.json",
+  "title": "health-sources status.json (written last by runner.export, under .export.lock; temp files in .tmp/)",
+  "description": "Fields read downstream: GHS pipeline/hs_contract.py + freshness.py (runs.*.last_status/last_success_at/last_error, sources.*.latest_published_at), CDC scripts/fetch-ccdc.mjs (generated_at, runs.cdc_weekly), hs push heartbeat (generated_at). audit/cross-repo.md X-14.",
+  "type": "object",
+  "required": [
+    "generated_at",
+    "window_days",
+    "by_source_days",
+    "total",
+    "sources",
+    "runs",
+    "by_source",
+    "last_run",
+    "last_enrich",
+    "enrich_attempts",
+    "retired_sources"
+  ],
+  "properties": {
+    "generated_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\+00:00$",
+      "description": "export time (end of run, or the injected now in tests). Not the collection time of any source. hs push sends it as heartbeat exportGeneratedAt."
+    },
+    "window_days": {
+      "type": "integer"
+    },
+    "by_source_days": {
+      "type": "integer"
+    },
+    "total": {
+      "type": "integer"
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "records",
+          "latest_published_at",
+          "stale",
+          "with_summary",
+          "enriched",
+          "summary_from_enrich"
+        ],
+        "properties": {
+          "latest_published_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "runs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "source",
+          "last_attempt_at",
+          "last_success_at",
+          "last_status",
+          "last_error",
+          "last_count",
+          "warnings"
+        ],
+        "properties": {
+          "last_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "run start time (one value for all sources of a run)"
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "run start time of the last successful attempt; for inbox sources the inbox file may be up to inbox_max_age_hours older (a warning is recorded when it is older than inbox_warn_age_hours)"
+          },
+          "last_status": {
+            "enum": [
+              "ok",
+              "failed"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "warnings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of warning strings, or null when there were none. Up to v0.4 this was a JSON-encoded array inside a string; since the 2026-12 audit fixes (HS-20) it is a real array. No known consumer (GHS hs_contract/freshness, CDC fetch-ccdc/hs-sync) reads it."
+          }
+        }
+      }
+    },
+    "by_source": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "records",
+          "bytes",
+          "path"
+        ]
+      }
+    },
+    "last_run": {
+      "type": "array"
+    },
+    "last_enrich": {
+      "type": "object"
+    },
+    "enrich_attempts": {
+      "type": "object"
+    },
+    "retired_sources": {
+      "type": "object"
+    }
+  }
+}

@@ -22,7 +22,11 @@ chmod 0440 /etc/sudoers.d/ghs-site && visudo -c
 ```
 
 目标一览：`paho`、`tw_cdc`、`nndss`（投递数据）、`ghs-data`（读出本来就公开的 GHS 站点数据）、`ghs-site`（投递构建好的网站包，
-由 root 的安装脚本校验、切换、冒烟测试、失败自动回滚）。
+由 root 的安装脚本校验、切换、冒烟测试、失败自动回滚）、`hs-status`（只读：hs 的 generated_at 与各来源最近成功时间，
+供 `.github/workflows/hs-watchdog.yml` 做「服务器整体失联 / hs 不再运行」的外部看门狗；不含错误正文与路径）。
+
+收件箱更新后由 `deploy/health-sources-inbox.path` → `health-sources-inbox.service`（`deploy/inbox-trigger`：去抖、避开 11:00 前
+15 分钟、不与正在跑的采集并发）启动一次 `health-sources.service`（见 `deploy/ALERTS.md`），不再等第二天 11:00。
 
 `restrict` = no-pty、no-port/agent/X11-forwarding、no-user-rc；`command=` 让这把钥匙只能运行接收脚本。
 接收脚本只认 `paho` / `tw_cdc`（→ `/var/lib/health-sources/inbox/<id>.jsonl`）和 `nndss`（→ `/var/lib/ghs-pipeline/raw/cdc_nndss_us.csv`），

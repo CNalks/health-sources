@@ -1,8 +1,10 @@
 [Unit]
 Description=health-sources: one-way incremental push to subscriber %i
 Wants=network-online.target
+# After= 只在两个启动任务同时排队时生效：采集正在跑（oneshot 处于 activating）时，推送等它结束再读库
 After=network-online.target health-sources.service
-# 本单元只读 SQLite（mode=ro），游标存在订阅方；失败不影响 health-sources 本身
+# 本单元只读 SQLite（mode=ro），游标存在订阅方；失败不影响 health-sources 本身，但要告警（旧版本推送失败无人知晓）
+OnFailure=hs-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -18,11 +20,11 @@ CPUQuota=30%
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=10min
+ReadOnlyPaths=/var/lib/health-sources /etc/health-sources
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=/var/lib/health-sources /etc/health-sources
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

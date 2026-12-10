@@ -105,8 +105,20 @@ def disease_tags(title: str, keywords: list[str] | None = None, limit: int = 5) 
     return found
 
 
+# 与国家名撞车、但指的不是国家的写法：匹配国家前先抹掉（美国州名、食品「火鸡」等）
+_NOT_COUNTRY_RE = re.compile(
+    r"(?<![a-zà-ÿ])(?:new mexico|new jersey|ground turkey|turkey (?:products?|burgers?|meat|breast|deli|sandwich(?:es)?))"
+    r"(?![a-zà-ÿ])"
+)
+# 标题里出现美国语境时，Georgia 指美国佐治亚州（MMWR / CDC HAN 常见），不是格鲁吉亚
+_US_CONTEXT_RE = re.compile(r"(?<![a-z])(?:united states|u\.s\.|usa)(?![a-z])")
+
+
 def country_iso3(title: str, limit: int = 5) -> list[str]:
     t = " " + re.sub(r"\s+", " ", (title or "").lower()) + " "
+    t = _NOT_COUNTRY_RE.sub(lambda m: " " * len(m.group(0)), t)
+    if _US_CONTEXT_RE.search(t):
+        t = re.sub(r"(?<![a-zà-ÿ])georgia(?![a-zà-ÿ])", " " * len("georgia"), t)
     idx = _country_index()
     found: list[str] = []
     for name in sorted(idx, key=len, reverse=True):

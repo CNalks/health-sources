@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""gh-dispatch <workflow-file> [key=value ...] —— 服务器 → GitHub Actions 的 workflow_dispatch（只用标准库）。
+
+为什么（audit/runtime-evidence.md、cross-repo.md X-08、DECISIONS.md D4）：GitHub 的 schedule 触发实测中位延迟 8.5–9 小时，
+个别日子不跑；服务器在任务完成 / 定时点主动派发，cron 只作兜底。
+
+  gh-dispatch fetch-blocked.yml reason=server     <- deploy/fetch-blocked-dispatch.timer（09:50 Asia/Shanghai）
+  gh-dispatch ghs-site.yml reason=server          <- GHS ghs-{events,pipeline}-refresh 成功后（ai4health-global ops/aliyun drop-in）
+  gh-dispatch hs-alert.yml unit=... result=...    <- deploy/notify/hs-notify（hs-alert@.service，任何单元 OnFailure）
+
+调用：POST https://api.github.com/repos/<repo>/actions/workflows/<file>/dispatches  {"ref": "main", "inputs": {...}}
+  - inputs 必须是目标工作流 on.workflow_dispatch.inputs 里声明过的键，否则 GitHub 返回 422；
+  - 令牌：fine-grained PAT，只授权本仓库 Actions: Read and write（不能推代码）。文件 /etc/health-sources/github-dispatch.token
+    （root 0600，内容就是令牌一行；也接受 GITHUB_DISPATCH_TOKEN=... 写法）。systemd 单元用 LoadCredential 交给进程
+    （$CREDENTIALS_DIRECTORY/github-dispatch.token）；以 root 直接运行时读原文件。令牌不进命令行、不进环境变量、不打印；
+  - 失败重试 3 次（连接错误 / 5xx / 429，指数退避 10 s、20 s、40 s）；401/403/404/422 不重试；
+  - 去抖：同一 workflow（hs-alert.yml 另按 unit 区分）10 分钟内只派发一次，状态在 $STATE_DIRECTORY（默认 /var/lib/gh-dispatch）。
+退出码：0 已派发或被去抖；1 GitHub 拒绝 / 网络失败；2 用法错误。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO = os.environ.get("GH_DISPATCH_REPO", "CNalks/health-sources")
+REF = os.environ.get("GH_DISPATCH_REF", "main")
+TOKEN_FILE = os.environ.get("GH_DISPATCH_TOKEN_FILE", "/etc/health-sources/github-dispatch.token")
+DEBOUNCE_SECONDS = int(os.environ.get("GH_DISPATCH_DEBOUNCE_SECONDS", "600"))
+RETRIES = 3
+BACKOFF_SECONDS = 10.0
+WORKFLOW_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}\.ya?ml$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
+VALUE_RE = re.compile(r"^[A-Za-z0-9@._:+/=-]{0,120}$")
+NO_RETRY = (400, 401, 403, 404, 422)
+
+
+def log(msg: str) -> None:
+    print(f"gh-dispatch: {msg}", file=sys.stderr)
+
+
+def read_token() -> str:
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    path = Path(cred_dir) / "github-dispatch.token" if cred_dir else Path(TOKEN_FILE)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"gh-dispatch: token unavailable ({type(exc).__name__}); see deploy/ALERTS.md")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line and line.split("=", 1)[0].strip() == "GITHUB_DISPATCH_TOKEN":
+            line = line.split("=", 1)[1].strip().strip('"').strip("'")
+        if line:
+            return line
+    raise SystemExit("gh-dispatch: token file is empty")
+
+
+def parse_args(argv: list[str]) -> tuple[str, dict[str, str]]:
+    if not argv or not WORKFLOW_RE.fullmatch(argv[0]):
+        raise ValueError("usage: gh-dispatch <workflow-file.yml> [key=value ...]")
+    inputs: dict[str, str] = {}
+    for kv in argv[1:]:
+        k, sep, v = kv.partition("=")
+        if not sep or not KEY_RE.fullmatch(k) or not VALUE_RE.fullmatch(v):
+            raise ValueError(f"bad input {kv[:40]!r} (allowed: key=[A-Za-z0-9@._:+/=-]*)")
+        inputs[k] = v
+    return argv[0], inputs
+
+
+def state_path(workflow: str, inputs: dict[str, str]) -> Path:
+    base = (os.environ.get("STATE_DIRECTORY") or "/var/lib/gh-dispatch").split(":")[0]
+    key = workflow
+    if "unit" in inputs:                       # 告警按单元去抖：不同单元的失败各自报
+        key += "@" + hashlib.sha256(inputs["unit"].encode()).hexdigest()[:12]
+    return Path(base) / f"{key}.last"
+
+
+def debounced(path: Path, now: float) -> bool:
+    try:
+        last = float(path.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return 0 <= now - last < DEBOUNCE_SECONDS
+
+
+def remember(path: Path, now: float) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{now:.0f}\n")
+    except OSError as exc:                     # 去抖只是优化：状态写不进去不影响派发结果
+        log(f"cannot record dispatch time ({type(exc).__name__}); debounce disabled")
+
+
+def main(argv: list[str], urlopen=urllib.request.urlopen, sleep=time.sleep, clock=time.time) -> int:
+    try:
+        workflow, inputs = parse_args(argv)
+    except ValueError as exc:
+        log(str(exc))
+        return 2
+    if not REPO_RE.fullmatch(REPO):
+        log("bad GH_DISPATCH_REPO")
+        return 2
+    state = state_path(workflow, inputs)
+    if debounced(state, clock()):
+        print(f"gh-dispatch {workflow}: debounced (dispatched less than {DEBOUNCE_SECONDS}s ago)")
+        return 0
+    body = json.dumps({"ref": REF, "inputs": inputs}).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/actions/workflows/{workflow}/dispatches",
+        data=body, method="POST",
+        headers={"Authorization": f"Bearer {read_token()}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "health-sources-gh-dispatch",
+                 "Content-Type": "application/json"})
+    for attempt in range(RETRIES + 1):
+        if attempt:
+            sleep(BACKOFF_SECONDS * (2 ** (attempt - 1)))
+        try:
+            with urlopen(req, timeout=30) as resp:
+                status = getattr(resp, "status", 204)
+            if status in (200, 201, 204):
+                remember(state, clock())
+                print(f"gh-dispatch {workflow}: dispatched {sorted(inputs)}")
+                return 0
+            log(f"{workflow}: unexpected HTTP {status} (attempt {attempt + 1}/{RETRIES + 1})")
+        except urllib.error.HTTPError as exc:
+            log(f"{workflow}: GitHub HTTP {exc.code} (attempt {attempt + 1}/{RETRIES + 1})")
+            if exc.code in NO_RETRY:           # 令牌 / 权限 / 工作流名 / inputs 不对：重试无用
+                return 1
+        except (urllib.error.URLError, OSError) as exc:
+            log(f"{workflow}: network error {type(exc).__name__} (attempt {attempt + 1}/{RETRIES + 1})")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
