@@ -1,0 +1,46 @@
+name: tests
+
+# D6：每次 push / PR 跑单元测试（离线，不需要任何 secret）。生产服务器 Python 3.10 起（Ubuntu 22.04），Actions 3.12。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - run: pip install -r requirements.txt
+
+      - name: Syntax check of the server-side scripts (not importable as modules)
+        run: |
+          python - <<'PY'
+          import ast, sys
+          for f in ("deploy/gh-dispatch", "deploy/notify/hs-notify", "deploy/intake/hs-intake"):
+              ast.parse(open(f, encoding="utf-8").read(), f)
+          print("python scripts ok")
+          PY
+          bash -n deploy/install.sh deploy/inbox-trigger .github/scripts/intake-ssh.sh
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v

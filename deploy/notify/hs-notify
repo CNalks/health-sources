@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+"""hs-notify alert <unit> —— 服务器单元失败 → GitHub 告警 issue（DECISIONS.md D4）。
+
+由 deploy/hs-alert@.service 调用（各单元 OnFailure=hs-alert@%n.service）。只是 gh-dispatch 的薄包装：
+    gh-dispatch hs-alert.yml unit=<unit> result=<..> exit_code=<..> exit_status=<..> at=<UTC ISO>
+.github/workflows/hs-alert.yml 用 GITHUB_TOKEN 在 ops-alert issue 上追加记录并让运行失败 → GitHub 给仓库所有者发邮件。
+
+载荷只含单元名和 systemd 给的结果码（MONITOR_SERVICE_RESULT / MONITOR_EXIT_CODE / MONITOR_EXIT_STATUS，systemd v251+
+才会传）：仓库公开，不发日志正文、主机名、路径。所有值先按白名单字符清洗。令牌处理、重试、去抖都在 gh-dispatch 里。
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+from datetime import datetime, timezone
+
+GH_DISPATCH = os.environ.get("HS_GH_DISPATCH", "/opt/health-sources/deploy/gh-dispatch")
+UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,100}$")
+
+
+def clean(v: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "", v or "")[:40]
+
+
+def build_args(unit: str, env=os.environ) -> list[str]:
+    unit = unit if UNIT_RE.fullmatch(unit or "") else "invalid-unit-name"
+    args = ["hs-alert.yml", f"unit={unit}"]
+    for key, var in (("result", "MONITOR_SERVICE_RESULT"), ("exit_code", "MONITOR_EXIT_CODE"),
+                     ("exit_status", "MONITOR_EXIT_STATUS")):
+        v = clean(env.get(var))
+        if v:
+            args.append(f"{key}={v}")
+    args.append("at=" + datetime.now(timezone.utc).replace(microsecond=0).isoformat())
+    return args
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[0] != "alert":
+        print("usage: hs-notify alert <unit>", file=sys.stderr)
+        return 2
+    args = build_args(argv[1])
+    os.execv(GH_DISPATCH, [GH_DISPATCH, *args])
+    return 1  # pragma: no cover - execv 不返回
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -14,11 +14,14 @@ class AdapterTests(unittest.TestCase):
     def test_mmwr_truncates_and_resolves_links(self):
         cfg = source_cfg("mmwr")
         cfg["max_items"] = 2
+        cfg["resolve_retry_delay_seconds"] = 0
         raw = "https://tools.cdc.gov/api/embed/downloader/download.asp?m=342778&c=766718"
         http = FakeHttp({"https://tools.cdc.gov/api/v2": fixture("mmwr.xml")},
                         {raw: "https://www.cdc.gov/mmwr/volumes/75/wr/mm7541a2.htm?s_cid=OS_mm7541a2_x"})
         recs = mmwr.fetch(cfg, http, NOW)
-        self.assertEqual(len(recs), 2)
+        # 第 2 条的下载跳转没解析出来：不入库（否则按 URL 算 id，下次解析成功又按 DOI 算出另一条，永久重复）
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(any("did not resolve" in w for w in cfg["_warnings"]))
         self.assertAllValid(recs)
         first = recs[0]
         self.assertEqual(first["url"], "https://www.cdc.gov/mmwr/volumes/75/wr/mm7541a2.htm")

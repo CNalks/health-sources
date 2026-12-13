@@ -6,7 +6,10 @@ transport = "https-hmac"
 window_days = 400          # 与 by-source 导出相同
 batch_size = 100
 max_requests_per_run = 40  # 首次全量约 15 次请求
-max_body_bytes = 90000     # CloudBase HTTP 访问服务：文本类请求体上限 100KB（EXCEED_MAX_PAYLOAD_SIZE）
+max_body_bytes = 90000     # CloudBase HTTP 访问服务：文本类请求体上限 100KB（EXCEED_MAX_PAYLOAD_SIZE）；含 deleted 与信封
+max_record_bytes = 16384   # hs-ingest 单条上限 16 KB：超了只在推送载荷里截短 authors，仍放不下就跳过（skippedOversize）
+# 对账（hs-reconcile@cdc）先发 {action:"capabilities"}：hs-ingest 声明 reconcile.idRange 时按 id 区间分片，
+# 每片 ≤ max_body_bytes − 1024；旧版 hs-ingest 且清单超过一个请求时不发、非 0 退出（见 push.py 文档 / DECISIONS D1）。
 
 # 与 CloudBase hs-ingest SOURCES 对齐：5 个文章源 + 8 个独立疫情通报源。先部署接收端，再扩展实际订阅配置。
 allowed_sources = ["cdc_weekly", "mmwr", "eid", "eurosurveillance", "plos_ntds", "who_don", "ecdc", "cdc_thn", "cdc_han", "hk_chp", "paho", "africa_cdc", "ukhsa"]

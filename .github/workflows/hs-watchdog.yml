@@ -1,0 +1,129 @@
+name: hs watchdog (dead-man switch)
+
+# Server-side alerts (hs-alert) cannot fire when the whole server is down (2026-12-04/05: ssh and http unreachable,
+# hs had no successful run for ~2 days and nothing reported it). This job looks at the server from the outside every
+# 3 hours (audit/DECISIONS.md D4) and fails (-> owner e-mail) and opens / updates an ops-alert issue when:
+#   - the server cannot be reached over the restricted intake key (target `hs-status`, read-only, no error texts);
+#   - hs status.json generated_at is older than 30 h (the daily 11:00 run did not export);
+#   - the public GHS freshness.json cannot be fetched or its generated_at is older than 30 h.
+# Per-source problems are only warnings here (GHS freshness.json `alert` items fail ghs-site.yml's monitor instead;
+# a source without a success for 50 h, or whose newest item is older than 90 days, is printed as a warning).
+# Scheduled runs are themselves delayed by GitHub, so this is a fallback, not a pager.
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hs-watchdog
+  cancel-in-progress: true
+
+env:
+  SITE: https://www.cnalks.cn/ai4health/global
+  MAX_AGE_HOURS: "30"
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HOST: ${{ secrets.HS_INTAKE_HOST }}
+      PORT: ${{ secrets.HS_INTAKE_PORT }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: SSH setup
+        env:
+          KEY: ${{ secrets.HS_INTAKE_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.HS_INTAKE_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/intake && chmod 600 ~/.ssh/intake
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Read hs status (retries on connection failure)
+        id: hs
+        continue-on-error: true
+        run: bash .github/scripts/intake-ssh.sh hs-status --out hs-status.json
+
+      - name: Read GHS freshness.json
+        id: fresh
+        continue-on-error: true
+        run: curl -sf --retry 3 --retry-all-errors --retry-delay 20 --max-time 60 "$SITE/data/freshness.json" -o freshness.json
+
+      - name: Clean up
+        if: always()
+        run: rm -f ~/.ssh/intake
+
+      - name: Check freshness
+        env:
+          HS_OK: ${{ steps.hs.outcome }}
+          FRESH_OK: ${{ steps.fresh.outcome }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, os, sys
+          now = dt.datetime.now(dt.timezone.utc)
+          max_h = float(os.environ.get("MAX_AGE_HOURS", "30"))
+          def age_h(s):
+              if not s: return None
+              try:
+                  d = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              return (now - (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc))).total_seconds() / 3600
+          bad = []
+          def load(path, ok, what):
+              if ok != "success":
+                  bad.append(f"{what}: could not be read (server / site unreachable?)"); return {}
+              try:
+                  return json.load(open(path))
+              except (OSError, ValueError) as exc:
+                  bad.append(f"{what}: unreadable ({type(exc).__name__})"); return {}
+          hs = load("hs-status.json", os.environ.get("HS_OK"), "hs status.json")
+          fr = load("freshness.json", os.environ.get("FRESH_OK"), "GHS freshness.json")
+          if hs.get("error"):
+              bad.append(f"hs: {hs['error']}")
+          for what, doc in (("hs status.json", hs), ("GHS freshness.json", fr)):
+              if not doc: continue
+              g = age_h(doc.get("generated_at"))
+              if g is None or g > max_h:
+                  bad.append(f"{what} generated_at={doc.get('generated_at')} ({'?' if g is None else round(g, 1)} h old > {max_h:.0f} h)")
+          for sid, r in sorted((hs.get("runs") or {}).items()):
+              a = age_h(r.get("last_success_at"))
+              if a is None or a > 50:
+                  print(f"::warning::{sid}: last_status={r.get('last_status')} last_success_at={r.get('last_success_at')} (> 50 h)")
+          for sid, latest in sorted((hs.get("latest") or {}).items()):
+              a = age_h(latest)
+              if a is not None and a > 90 * 24:
+                  print(f"::warning::{sid}: newest item {latest} (> 90 days; feed may have stopped)")
+          for b in bad:
+              print(f"::error::{b}")
+          print(f"hs generated_at {hs.get('generated_at')}; GHS generated_at {fr.get('generated_at')}; {len(bad)} problem(s)")
+          with open("problems.txt", "w") as fh:
+              fh.write("\n".join(bad))
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Open / update the ops-alert issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          body="$(date -u +%FT%TZ) watchdog: $(tr '\n' ';' < problems.txt 2>/dev/null | cut -c1-900) — $RUN_URL"
+          gh label create ops-alert --repo "$REPO" --color B60205 --description "server-side failure" 2>/dev/null || true
+          num=$(gh issue list --repo "$REPO" --label ops-alert --state open --limit 1 --json number --jq '.[0].number // empty' || true)
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --repo "$REPO" --body "$body" || true
+          else
+            gh issue create --repo "$REPO" --label ops-alert --title "Server alert: health-sources watchdog" --body "$body" || true
+          fi

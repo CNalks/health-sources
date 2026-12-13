@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .schema import FIELDS
@@ -92,6 +93,21 @@ MIGRATIONS = {
 CONTENT_FIELDS = [f for f in FIELDS if f not in ("id", "fetched_at", "status")]
 
 
+def _next_stamp(last: str | None, now: str) -> str:
+    """写入时间戳：不早于 now，且严格大于库里已有的最大值（同格式 ISO 字符串，按字典序比较）。
+
+    下游推送按 (updated_at, id) / (deleted_at, id) 复合游标增量读。旧实现整个运行（或整个回补）都用同一个
+    `now`，推送若在两次提交之间读库，游标会停在 (now, 已提交的最大 id)，之后同一 `now`、id 更小的记录永远读不到。
+    每个写事务在拿到写锁之后取一个严格递增的戳，读者看到的任何已提交数据都 < 之后的新戳，游标不会越过未来的写入。
+    """
+    if not last or last < now:
+        return now
+    try:
+        return (datetime.fromisoformat(last.replace("Z", "+00:00")) + timedelta(seconds=1)).isoformat()
+    except ValueError:
+        return now
+
+
 class Store:
     def __init__(self, path: str | Path, readonly: bool = False):
         self.path = Path(path)
@@ -113,6 +129,18 @@ class Store:
 
     def close(self) -> None:
         self.conn.close()
+
+    # ---- 写事务：先拿写锁再取时间戳（见 _next_stamp） ----
+
+    def _begin_write(self) -> None:
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+
+    def _record_stamp(self, now: str) -> str:
+        return _next_stamp(self.conn.execute("SELECT MAX(updated_at) FROM records").fetchone()[0], now)
+
+    def _tomb_stamp(self, now: str) -> str:
+        return _next_stamp(self.conn.execute("SELECT MAX(deleted_at) FROM tombstones").fetchone()[0], now)
 
     @staticmethod
     def _to_row(rec: dict) -> dict:
@@ -140,13 +168,15 @@ class Store:
         """返回 {'new': n, 'updated': n, 'unchanged': n}。"""
         stats = {"new": 0, "updated": 0, "unchanged": 0}
         with self.conn:
+            self._begin_write()
+            stamp = self._record_stamp(now)
             for rec in records:
                 row = self._to_row(rec)
                 old = self.conn.execute("SELECT * FROM records WHERE id = ?", (rec["id"],)).fetchone()
                 if old is None:
                     stats["new"] += 1
                     cols = list(FIELDS) + ["first_seen_at", "updated_at"]
-                    vals = [row[f] for f in FIELDS] + [now, now]
+                    vals = [row[f] for f in FIELDS] + [now, stamp]
                     self.conn.execute(
                         f"INSERT INTO records ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals
                     )
@@ -165,7 +195,7 @@ class Store:
                 sets = ", ".join(f"{f} = ?" for f in CONTENT_FIELDS)
                 self.conn.execute(
                     f"UPDATE records SET {sets}, fetched_at = ?, status = 'ok', updated_at = ? WHERE id = ?",
-                    [merged[f] for f in CONTENT_FIELDS] + [row["fetched_at"], now if changed else old["updated_at"], rec["id"]],
+                    [merged[f] for f in CONTENT_FIELDS] + [row["fetched_at"], stamp if changed else old["updated_at"], rec["id"]],
                 )
         return stats
 
@@ -206,8 +236,10 @@ class Store:
         from .util import now_iso
         now = now or now_iso()
         with self.conn:
+            self._begin_write()
+            tstamp = self._tomb_stamp(now)
             for row in self.conn.execute("SELECT id FROM records WHERE source = ?", (source,)).fetchall():
-                self._tombstone(row["id"], source, now, "retired")
+                self._tombstone(row["id"], source, tstamp, "retired")
             cur = self.conn.execute("DELETE FROM records WHERE source = ?", (source,))
             self.conn.execute("DELETE FROM source_runs WHERE source = ?", (source,))
             self.conn.execute("DELETE FROM enrich_attempts WHERE id NOT IN (SELECT id FROM records)")
@@ -226,6 +258,8 @@ class Store:
             f"SELECT id, url, source FROM records WHERE doi IS NULL AND kind = 'article' AND source IN ({marks})", sources
         ).fetchall()
         with self.conn:
+            self._begin_write()
+            stamp, tstamp = self._record_stamp(now), self._tomb_stamp(now)
             for row in rows:
                 doi = derive(row["url"])
                 if not doi:
@@ -233,17 +267,42 @@ class Store:
                 new_id = make_id(doi, row["url"])
                 if self.conn.execute("SELECT 1 FROM records WHERE id = ?", (new_id,)).fetchone():
                     self.conn.execute("DELETE FROM records WHERE id = ?", (row["id"],))
-                    self._tombstone(row["id"], row["source"], now, "merged")
+                    self._tombstone(row["id"], row["source"], tstamp, "merged")
                     out["merged"] += 1
                 else:
                     # 换 id 等于「旧 id 删除 + 新 id 出现」：旧 id 留删除标记，新 id 的 updated_at 更新，下游才会收到
                     self.conn.execute("UPDATE records SET id = ?, doi = ?, updated_at = ? WHERE id = ?",
-                                      (new_id, doi, now, row["id"]))
+                                      (new_id, doi, stamp, row["id"]))
                     self.conn.execute("DELETE FROM tombstones WHERE id = ?", (new_id,))
-                    self._tombstone(row["id"], row["source"], now, "rekeyed")
+                    self._tombstone(row["id"], row["source"], tstamp, "rekeyed")
                     out["rekeyed"] += 1
                 self.conn.execute("DELETE FROM enrich_attempts WHERE id = ?", (row["id"],))
         return out
+
+    def merge_url_aliases(self, source: str, url_prefix: str, now: str | None = None) -> int:
+        """清理同一篇的「URL 版」重复记录：该来源里 doi 为空、url 以 url_prefix 开头（如 MMWR 没解析出来的
+        tools.cdc.gov 下载跳转地址），且同来源已有标题完全相同的 DOI 记录 → 删除 URL 版并留删除标记（reason=merged）。
+        配不上的保留不动（不推测）。返回删除条数。"""
+        from .util import now_iso
+        now = now or now_iso()
+        n = 0
+        with self.conn:
+            self._begin_write()
+            tstamp = self._tomb_stamp(now)
+            rows = self.conn.execute(
+                "SELECT id, title FROM records WHERE source = ? AND doi IS NULL AND substr(url, 1, ?) = ?",
+                (source, len(url_prefix), url_prefix)).fetchall()
+            for row in rows:
+                twin = self.conn.execute(
+                    "SELECT 1 FROM records WHERE source = ? AND doi IS NOT NULL AND title = ? AND id != ? LIMIT 1",
+                    (source, row["title"], row["id"])).fetchone()
+                if not twin:
+                    continue
+                self.conn.execute("DELETE FROM records WHERE id = ?", (row["id"],))
+                self.conn.execute("DELETE FROM enrich_attempts WHERE id = ?", (row["id"],))
+                self._tombstone(row["id"], source, tstamp, "merged")
+                n += 1
+        return n
 
     # ---- enrich（按 DOI 回查） ----
 
@@ -274,19 +333,21 @@ class Store:
         返回实际写入的字段名。"""
         if not updates:
             return []
-        old = self.conn.execute("SELECT * FROM records WHERE id = ?", (rec_id,)).fetchone()
-        if old is None:
-            return []
-        fields = json.loads(old["enriched_fields"] or "[]")
-        row = self._to_row({**self._from_row(old), **updates})
-        for f in updates:
-            if f not in fields:
-                fields.append(f)
-        sets = ", ".join(f"{f} = ?" for f in updates)
         with self.conn:
+            self._begin_write()
+            old = self.conn.execute("SELECT * FROM records WHERE id = ?", (rec_id,)).fetchone()
+            if old is None:
+                return []
+            fields = json.loads(old["enriched_fields"] or "[]")
+            row = self._to_row({**self._from_row(old), **updates})
+            for f in updates:
+                if f not in fields:
+                    fields.append(f)
+            sets = ", ".join(f"{f} = ?" for f in updates)
+            # enriched_at 仍记本次运行时间；updated_at（推送游标）取严格递增的写入戳
             self.conn.execute(
                 f"UPDATE records SET {sets}, enriched_at = ?, enrich_source = ?, enriched_fields = ?, updated_at = ? WHERE id = ?",
-                [row[f] for f in updates] + [now, source, json.dumps(fields), now, rec_id],
+                [row[f] for f in updates] + [now, source, json.dumps(fields), self._record_stamp(now), rec_id],
             )
         return list(updates)
 
@@ -379,6 +440,13 @@ class Store:
             rec["sort_key"] = r["published_at"] or r["first_seen_at"]
             yield rec
 
+    def max_updated_at(self) -> str | None:
+        """库内最大 updated_at（对账的 manifestAsOf，D1）。须在读清单之前调用：之后提交的写入拿到的戳
+        （_next_stamp：严格大于当时的最大值）都 > 它，订阅方据此不会误删清单生成后才推到的条目。"""
+        if not self._has_table("records"):
+            return None
+        return self.conn.execute("SELECT MAX(updated_at) FROM records").fetchone()[0]
+
     def _has_table(self, name: str) -> bool:
         return self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
@@ -395,7 +463,18 @@ class Store:
         return [self._from_row(r) for r in self.conn.execute(sql, args)]
 
     def source_runs(self) -> dict[str, dict]:
-        return {r["source"]: dict(r) for r in self.conn.execute("SELECT * FROM source_runs ORDER BY source")}
+        """status.json 的 runs。warnings 在库里是 JSON 文本，这里解码成列表（旧实现原样输出成「JSON 里套 JSON 字符串」）。"""
+        out = {}
+        for r in self.conn.execute("SELECT * FROM source_runs ORDER BY source"):
+            d = dict(r)
+            w = d.get("warnings")
+            if isinstance(w, str):
+                try:
+                    d["warnings"] = json.loads(w)
+                except ValueError:
+                    d["warnings"] = [w]
+            out[r["source"]] = d
+        return out
 
     def source_summary(self) -> dict[str, dict]:
         out = {}

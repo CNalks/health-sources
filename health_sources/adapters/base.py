@@ -1,5 +1,9 @@
-"""适配器共用的记录构造函数。"""
+"""适配器共用的记录构造函数，以及收件箱（GitHub Actions 代抓 → 服务器 inbox）读取。"""
 from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
 
 from .. import keywords as kw
 from .. import tags as tagmod
@@ -74,4 +78,28 @@ def _meta(meta: dict | None) -> dict:
         elif isinstance(v, (int, float)) and f in ("volume", "issue"):
             v = str(int(v))
         out[f] = v
+    return out
+
+
+def from_inbox(path: Path, cfg: dict) -> list[dict]:
+    """读 Actions 推来的 JSONL（已是统一字段）。超过 inbox_max_age_hours → 抛错（runner 标 stale，不造数据）；
+    超过 inbox_warn_age_hours（默认 30）→ 照常使用，但记 warning，status.json 里能看出收件箱迟到。"""
+    age_h = (time.time() - path.stat().st_mtime) / 3600
+    max_age = float(cfg.get("inbox_max_age_hours", 72))
+    if age_h > max_age:
+        raise RuntimeError(f"inbox {path.name} is {age_h:.0f} h old (> {max_age:.0f} h); last push from Actions missing")
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if rec.get("source") != cfg["id"]:
+            raise ValueError(f"inbox record from source {rec.get('source')!r}, expected {cfg['id']!r}")
+        out.append(rec)
+    if not out:
+        raise RuntimeError(f"inbox {path.name} is empty")
+    warn_h = float(cfg.get("inbox_warn_age_hours", 30))
+    if age_h > warn_h:
+        cfg.setdefault("_warnings", []).append(f"inbox {path.name} is {age_h:.0f} h old (Actions delivery late)")
     return out

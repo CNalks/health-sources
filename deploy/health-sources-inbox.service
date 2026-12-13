@@ -1,0 +1,20 @@
+[Unit]
+Description=health-sources: start one collection run after a new inbox delivery (debounced, never concurrent)
+OnFailure=hs-alert@%n.service
+
+[Service]
+Type=oneshot
+# root：需要 systemctl start health-sources.service。本单元自己不读写数据，只看时间戳和单元状态。
+# 先等 2 分钟：fetch-blocked 依次投递 paho、tw_cdc、nndss，相隔几十秒；等待期间的新事件合并进同一次。
+ExecStartPre=/bin/sleep 120
+ExecStart=/opt/health-sources/deploy/inbox-trigger
+TimeoutStartSec=50min
+ReadOnlyPaths=/var/lib/health-sources
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

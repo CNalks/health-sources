@@ -12,10 +12,15 @@ from tests.test_core import good_record
 
 NOW = datetime(2026, 10, 25, 3, 0, tzinfo=timezone.utc)
 
-class FakeSubscriber:
-    """与 CDC-Weekly-Digest cloudfunctions/hs-ingest 相同语义的内存实现。"""
+FULL_CAPS = ("reconcile.idRange", "upsert.rejected", "heartbeat.complete")
 
-    def __init__(self, fail_on_upsert: int | None = None):
+
+class FakeSubscriber:
+    """与 CDC-Weekly-Digest cloudfunctions/hs-ingest（reconcile v2，DECISIONS.md D1/D2）相同语义的内存实现。
+    capabilities=None 模拟旧版 hs-ingest：capabilities 报 unknown action，reconcile 忽略 idRange / manifestAsOf。"""
+
+    def __init__(self, fail_on_upsert: int | None = None, capabilities=FULL_CAPS, reject_ids=(),
+                 fail_on_reconcile_part: int | None = None):
         self.items: dict[str, dict] = {}
         self.state = {"records": None, "deleted": None}
         self.heartbeats: list[dict] = []
@@ -23,10 +28,17 @@ class FakeSubscriber:
         self.fail_on_upsert = fail_on_upsert
         self.writes = 0
         self.bodies: list[dict] = []
+        self.capabilities = capabilities
+        self.reject_ids = set(reject_ids)
+        self.fail_on_reconcile_part = fail_on_reconcile_part
 
     def call(self, body):
         self.bodies.append(body)
         a = body["action"]
+        if a == "capabilities":
+            if self.capabilities is None:
+                raise P.TransportError('subscriber rejected: {"code": "VALIDATION_ERROR", "message": "unknown action"}')
+            return {"capabilities": list(self.capabilities)}
         if a == "cursor":
             return dict(self.state)
         if a == "upsert":
@@ -34,11 +46,15 @@ class FakeSubscriber:
             if self.fail_on_upsert == self.upserts:
                 raise P.TransportError("boom")
             written = skipped = 0
+            rejected = []
             for d in body["deleted"]:
                 if d["id"] in self.items and not self.items[d["id"]].get("deleted"):
                     self.items[d["id"]] = {**self.items[d["id"]], "deleted": True}
                     self.writes += 1
             for r in body["records"]:
+                if r["id"] in self.reject_ids:          # D2：逐条拒收，整批仍 ok
+                    rejected.append({"id": r["id"], "reason": "record too large"})
+                    continue
                 old = self.items.get(r["id"])
                 if old and not old.get("deleted") and old["content_hash"] == r["content_hash"]:
                     skipped += 1
@@ -48,24 +64,43 @@ class FakeSubscriber:
                 self.writes += 1
             if body.get("cursor"):
                 self.state = dict(body["cursor"])
-            return {"written": written, "skipped": skipped, "deleted": len(body["deleted"])}
+            out = {"written": written, "skipped": skipped, "deleted": len(body["deleted"])}
+            if rejected:
+                out["rejected"] = rejected
+            return out
         if a == "heartbeat":
             self.heartbeats.append(body)
             return {}
         if a == "reconcile":
+            v2 = self.capabilities is not None and "reconcile.idRange" in self.capabilities
+            rng = body.get("idRange") if v2 else None          # 旧版忽略 idRange 与 manifestAsOf
+            as_of = body.get("manifestAsOf") if v2 else None
+            lo = rng["from"] if rng else ""
+            hi = rng["to"] if rng else None
+            in_range = lambda i: i >= lo and (hi is None or i < hi)  # noqa: E731
             have = {i: h for i, h in body["manifest"]}
+            if rng and not all(in_range(i) for i in have):
+                raise P.TransportError("subscriber rejected: manifest entry outside idRange")
+            if v2 and self.fail_on_reconcile_part is not None and body.get("part") == self.fail_on_reconcile_part:
+                raise P.TransportError("boom")
             missing = [i for i in have if i not in self.items or self.items[i].get("deleted")]
             changed = [i for i in have if i in self.items and not self.items[i].get("deleted") and self.items[i]["content_hash"] != have[i]]
             marked = 0
             for i, doc in self.items.items():
-                if i not in have and not doc.get("deleted") and (doc.get("sort_key") or "") >= body["windowSince"]:
-                    doc["deleted"] = True
-                    marked += 1
+                if not in_range(i) or i in have or doc.get("deleted") or (doc.get("sort_key") or "") < body["windowSince"]:
+                    continue
+                if as_of and (doc.get("hs_updated_at") or "") > as_of:
+                    continue                                      # D1：清单生成之后才推到的条目不删
+                doc["deleted"] = True
+                marked += 1
             return {"missing": missing, "changed": changed, "markedDeleted": marked}
         raise AssertionError(a)
 
     def live(self):
         return {i: d for i, d in self.items.items() if not d.get("deleted")}
+
+    def of(self, action):
+        return [b for b in self.bodies if b["action"] == action]
 
 
 def rid(n: int) -> str:
@@ -106,6 +141,7 @@ class PushTests(unittest.TestCase):
         self.assertEqual(doc["sort_key"], "2026-10-20T00:00:00+00:00")
         self.assertEqual(doc["content_hash"], P.content_hash({k: v for k, v in doc.items() if k != "deleted"}))
         self.assertEqual(fake.heartbeats[-1]["exportGeneratedAt"], "2026-10-24T03:01:00+00:00")
+        self.assertEqual(fake.heartbeats[-1]["runStatus"], "ok")       # D3：游标推到末尾才是 ok
         # 第二天：同样内容再抓到（只变 fetched_at）→ 不推；一条改了摘要 → 只推这一条
         again = recs(10)
         for r in again:
@@ -125,6 +161,9 @@ class PushTests(unittest.TestCase):
         with self.assertRaises(P.TransportError):
             P.push(self.ro(), fake, self.sub, now=NOW)
         self.assertEqual(len(fake.live()), 4)
+        # HS-28 / D3：失败也发心跳，runStatus=failed，且不声明导出时间（订阅方不会据此推进导出新鲜度）
+        self.assertEqual(fake.heartbeats[-1]["runStatus"], "failed")
+        self.assertIsNone(fake.heartbeats[-1]["exportGeneratedAt"])
         self.assertEqual(fake.state["records"]["id"], rid(4))
         fake.fail_on_upsert = None
         s = P.push(self.ro(), fake, self.sub, now=NOW)   # 本地不存任何状态：从订阅方游标续传
@@ -217,11 +256,14 @@ class PushTests(unittest.TestCase):
             r["summary"] = "x" * 3000
         self.store.upsert(big, "2026-10-24T03:00:00+00:00")
         fake = FakeSubscriber()
-        self.sub.max_body_bytes = 8000
+        # 每条约 3.7 KB；预算 = 上限 − 1024（信封）− deleted：9000 → 每批 2 条（旧实现不留信封余量，用 8000）
+        self.sub.max_body_bytes = 9000
         P.push(self.ro(), fake, self.sub, now=NOW)
-        sizes = [len(b["records"]) for b in fake.bodies if b["action"] == "upsert"]
+        sizes = [len(b["records"]) for b in fake.of("upsert")]
         self.assertEqual(sizes, [2, 2])
         self.assertEqual(len(fake.live()), 4)
+        for b in fake.of("upsert"):
+            self.assertLessEqual(len(json.dumps(b, ensure_ascii=False).encode("utf-8")), 9000)
 
 
     def test_allowed_sources_skips_news(self):
@@ -349,6 +391,225 @@ class CliTests(unittest.TestCase):
                 rc = main(["--data-dir", d, "push", "--subscriber", "cdc", "--config-dir", d, "--dry-run"])
             out = json.loads(buf.getvalue())
             self.assertEqual((rc, out["records"], out["complete"]), (0, 3, True))
+
+
+class ReconcileV2Tests(unittest.TestCase):
+    """D1：capabilities + idRange 分片 + manifestAsOf（audit/DECISIONS.md）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "hs.sqlite"
+        self.store = Store(self.db)
+        self.store.upsert(recs(60), "2026-10-24T03:00:00+00:00")
+        self.sub = P.Subscriber(name="cdc", transport="fake", batch_size=100, max_requests_per_run=20,
+                                max_body_bytes=4000)       # 每条清单项约 90 字节 → 约 30 条一片 → 至少 2 片
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def ro(self):
+        s = Store(self.db, readonly=True)
+        self.addCleanup(s.close)
+        return s
+
+    def synced(self, **kw):
+        fake = FakeSubscriber(**kw)
+        P.push(self.ro(), fake, self.sub, now=NOW)
+        fake.bodies.clear()
+        return fake
+
+    def test_parts_cover_the_whole_id_space_contiguously(self):
+        fake = self.synced()
+        s = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertTrue(s["complete"])
+        self.assertEqual(fake.bodies[0]["action"], "capabilities")
+        parts = fake.of("reconcile")
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertEqual(s["parts"], len(parts))
+        self.assertEqual(parts[0]["idRange"]["from"], "")             # 首片 from=""
+        self.assertIsNone(parts[-1]["idRange"]["to"])                 # 末片 to=null
+        for k, body in enumerate(parts):
+            self.assertEqual((body["part"], body["parts"]), (k, len(parts)))
+            ids = [m[0] for m in body["manifest"]]
+            self.assertEqual(ids, sorted(ids))
+            lo, hi = body["idRange"]["from"], body["idRange"]["to"]
+            self.assertTrue(all(i >= lo and (hi is None or i < hi) for i in ids))
+            if k + 1 < len(parts):                                    # 首尾相接：to = 下一片第一个 id
+                self.assertEqual(hi, parts[k + 1]["manifest"][0][0])
+                self.assertEqual(hi, parts[k + 1]["idRange"]["from"])
+            self.assertLessEqual(len(json.dumps(body, ensure_ascii=False).encode("utf-8")),
+                                 self.sub.max_body_bytes - 1024)      # 每片（含信封）≤ 上限 − 1024
+            self.assertEqual(body["manifestAsOf"], "2026-10-24T03:00:00+00:00")
+            self.assertEqual(body["windowSince"], P.window_since(NOW, self.sub.window_days))
+        self.assertEqual(sorted(m[0] for b in parts for m in b["manifest"]), [rid(i) for i in range(1, 61)])
+        self.assertEqual((s["missing"], s["changed"], s["markedDeleted"]), (0, 0, 0))
+
+    def test_manifest_parts_boundaries_helper(self):
+        env = {"action": "reconcile", "subscriber": "cdc", "windowSince": "x", "manifestAsOf": "y"}
+        man = [[rid(i), "0" * 64] for i in range(1, 101)]
+        parts = P.manifest_parts(man, 3000, env)
+        self.assertGreater(len(parts), 3)
+        self.assertEqual(parts[0]["idRange"]["from"], "")
+        self.assertIsNone(parts[-1]["idRange"]["to"])
+        for a, b in zip(parts, parts[1:]):
+            self.assertEqual(a["idRange"]["to"], b["idRange"]["from"])
+            self.assertEqual(a["idRange"]["to"], b["manifest"][0][0])
+        self.assertEqual([m for p in parts for m in p["manifest"]], man)
+        single = P.manifest_parts(man[:3], 900_000, env)
+        self.assertEqual([(p["idRange"], p["part"], p["parts"]) for p in single], [({"from": "", "to": None}, 0, 1)])
+
+    def test_soft_delete_respects_range_and_manifest_as_of(self):
+        fake = self.synced()
+        window_doc = {"content_hash": "y", "sort_key": "2026-10-01T00:00:00+00:00", "deleted": False}
+        fake.items["ffffffffffffff01"] = {"id": "ffffffffffffff01", **window_doc, "hs_updated_at": "2026-10-01T00:00:00+00:00"}
+        # 清单生成之后才由增量推送送到的条目（hs_updated_at 比 manifestAsOf 新）：不得删除（X-02）
+        fake.items["ffffffffffffff02"] = {"id": "ffffffffffffff02", **window_doc, "hs_updated_at": "2026-10-24T03:00:05+00:00"}
+        s = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertTrue(s["complete"])
+        self.assertEqual(s["markedDeleted"], 1)
+        self.assertTrue(fake.items["ffffffffffffff01"]["deleted"])
+        self.assertFalse(fake.items["ffffffffffffff02"]["deleted"])
+
+    def test_no_capability_and_too_large_sends_nothing(self):
+        fake = self.synced(capabilities=None)          # 旧版 hs-ingest
+        with self.assertLogs("health_sources.push", level="WARNING"):
+            s = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertFalse(s["complete"])
+        self.assertIn("reconcile.idRange", s["error"])
+        self.assertEqual([b["action"] for b in fake.bodies], ["capabilities"])   # 不发超限请求，也不发分片
+        self.assertEqual(s["capabilities"], [])
+
+    def test_no_capability_but_fits_uses_legacy_single_request(self):
+        fake = self.synced(capabilities=None)
+        self.sub.max_body_bytes = 900_000
+        s = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertTrue(s["complete"])
+        (body,) = fake.of("reconcile")
+        self.assertNotIn("idRange", body)
+        self.assertNotIn("part", body)
+        self.assertEqual(len(body["manifest"]), 60)
+        self.assertEqual(body["manifestAsOf"], "2026-10-24T03:00:00+00:00")
+
+    def test_failed_part_stops_the_rest_and_exits_nonzero(self):
+        fake = self.synced(fail_on_reconcile_part=1)
+        del fake.items[rid(1)]                         # 第 0 片里缺一条：仍会补推
+        s = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertFalse(s["complete"])
+        self.assertIn("part 1", s["error"])
+        self.assertEqual([b["part"] for b in fake.of("reconcile")], [0, 1])     # 第 2 片及以后不发
+        self.assertEqual(s["partsDone"], 1)
+        self.assertEqual(s["resent"], 1)
+        self.assertIn(rid(1), fake.live())
+
+    def test_top_level_capabilities_envelope_is_understood(self):
+        sess = FakeSession({"ok": True, "capabilities": ["reconcile.idRange"]})
+        t = P.HmacHttpsTransport("https://example.org/hs-ingest", "s3cret", session=sess, clock=lambda: 100)
+        self.assertEqual(P.get_capabilities(t, self.sub), {"reconcile.idRange"})
+        sess2 = FakeSession({"ok": True, "data": {"capabilities": ["reconcile.idRange", 7]}})
+        t2 = P.HmacHttpsTransport("https://example.org/hs-ingest", "s3cret", session=sess2, clock=lambda: 100)
+        self.assertEqual(P.get_capabilities(t2, self.sub), {"reconcile.idRange"})
+        sess3 = FakeSession({"ok": False, "error": {"code": "VALIDATION_ERROR", "message": "unknown action"}})
+        t3 = P.HmacHttpsTransport("https://example.org/hs-ingest", "s3cret", session=sess3, clock=lambda: 100)
+        self.assertEqual(P.get_capabilities(t3, self.sub), set())
+
+    def test_empty_manifest_is_refused(self):
+        sub = P.Subscriber(name="cdc", transport="fake", allowed_sources=["nothing_here"])
+        fake = FakeSubscriber()
+        s = P.reconcile(self.ro(), fake, sub, now=NOW)
+        self.assertFalse(s["complete"])
+        self.assertEqual(fake.bodies, [])
+
+    def test_dry_run_reconcile_counts_parts(self):
+        t = P.DryRunTransport()
+        s = P.reconcile(self.ro(), t, self.sub, now=NOW)
+        self.assertTrue(s["complete"])
+        self.assertGreaterEqual(s["parts"], 2)
+        self.assertTrue(all(c["bytes"] <= self.sub.max_body_bytes - 1024 for c in t.calls if c["action"] == "reconcile"))
+
+
+class RejectedAndRetryTests(unittest.TestCase):
+    """D2：逐条拒收计数、网络抖动重试（每次换 nonce）；D3：runStatus。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "hs.sqlite"
+        self.store = Store(self.db)
+        self.sub = P.Subscriber(name="cdc", transport="fake", batch_size=4)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def ro(self):
+        s = Store(self.db, readonly=True)
+        self.addCleanup(s.close)
+        return s
+
+    def test_rejected_records_are_counted_and_do_not_stall_the_cursor(self):
+        self.store.upsert(recs(6), "2026-10-24T03:00:00+00:00")
+        fake = FakeSubscriber(reject_ids={rid(2)})
+        with self.assertLogs("health_sources.push", level="WARNING") as logs:
+            s = P.push(self.ro(), fake, self.sub, now=NOW)
+        self.assertTrue(s["complete"])
+        self.assertEqual(s["rejected"], 1)
+        self.assertEqual(fake.state["records"]["id"], rid(6))           # 游标越过被拒的那条
+        self.assertEqual(sorted(fake.live()), [rid(i) for i in (1, 3, 4, 5, 6)])
+        hb = fake.heartbeats[-1]
+        self.assertEqual((hb["runStatus"], hb["stats"]["rejected"], hb["stats"]["skippedOversize"]), ("ok", 1, 0))
+        self.assertTrue(any(rid(2) in m for m in logs.output))
+        # 周对账再报 missing → 补推时仍被拒，计数可见，但不报错
+        r = P.reconcile(self.ro(), fake, self.sub, now=NOW)
+        self.assertTrue(r["complete"])
+        self.assertEqual((r["missing"], r["rejected"]), (1, 1))
+
+    def _transport(self, responses):
+        class Resp:
+            def __init__(self, status, data):
+                self.status_code, self._d = status, data
+
+            def json(self):
+                if self._d is None:
+                    raise ValueError("not json")
+                return self._d
+
+        class Sess:
+            def __init__(self):
+                self.sent = []
+
+            def post(self, url, data=None, headers=None, timeout=None):
+                self.sent.append(headers)
+                r = responses.pop(0)
+                if isinstance(r, Exception):
+                    raise r
+                return Resp(*r)
+
+        sess, slept = Sess(), []
+        t = P.HmacHttpsTransport("https://example.org/hs-ingest", "s3cret", session=sess, clock=lambda: 100,
+                                 sleep=slept.append)
+        return t, sess, slept
+
+    def test_5xx_429_and_network_errors_are_retried_with_fresh_nonce(self):
+        import requests
+        t, sess, slept = self._transport([requests.ConnectionError("reset"), (502, None),
+                                          (429, {"code": "TOO_MANY_REQUESTS"}), (200, {"ok": True, "data": {"x": 1}})])
+        self.assertEqual(t.call({"action": "cursor"}), {"x": 1})
+        nonces = [h["X-HS-Nonce"] for h in sess.sent]
+        self.assertEqual(len(nonces), 4)
+        self.assertEqual(len(set(nonces)), 4)                          # 每次重试换 nonce
+        self.assertEqual(slept, [2.0, 4.0, 8.0])                       # 指数退避，最多重试 3 次
+
+    def test_gives_up_after_three_retries(self):
+        t, sess, slept = self._transport([(503, None)] * 4 + [(200, {"ok": True, "data": {}})])
+        with self.assertRaisesRegex(P.TransportError, "HTTP 503"):
+            t.call({"action": "cursor"})
+        self.assertEqual(len(sess.sent), 4)
+
+    def test_4xx_rejection_is_not_retried(self):
+        t, sess, slept = self._transport([(400, {"ok": False, "error": {"code": "VALIDATION_ERROR"}})])
+        with self.assertRaisesRegex(P.TransportError, "VALIDATION_ERROR"):
+            t.call({"action": "upsert"})
+        self.assertEqual((len(sess.sent), slept), (1, []))
 
 
 if __name__ == "__main__":

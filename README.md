@@ -2,7 +2,7 @@
 
 [![Secret scan](https://github.com/CNalks/health-sources/actions/workflows/gitleaks.yml/badge.svg)](https://github.com/CNalks/health-sources/actions/workflows/gitleaks.yml)
 [![Fetch blocked sources](https://github.com/CNalks/health-sources/actions/workflows/fetch-blocked.yml/badge.svg)](https://github.com/CNalks/health-sources/actions/workflows/fetch-blocked.yml)
-![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![License](https://img.shields.io/badge/code-Apache--2.0-green)
+![Tests](https://github.com/CNalks/health-sources/actions/workflows/tests.yml/badge.svg) ![Python](https://img.shields.io/badge/python-3.10%2B-blue) ![License](https://img.shields.io/badge/code-Apache--2.0-green)
 
 > Shared collection layer for public-health **articles** and **news / official notices** (WHO DON, ECDC, MMWR,
 > Eurosurveillance, EID, PLOS NTDs, China CDC Weekly, US CDC travel notices, Africa CDC, PAHO alerts).
@@ -124,6 +124,8 @@ CDC Weekly 只读订阅官网 RSS，**不抓文章页面**（官网会弹验证�
 - 每页 / 每期解析完立即写库（按 id 去重合并），不把整段历史读进内存；
 - 一个来源失败不影响其他来源；不改 `source_runs`（每日采集的健康状态），结果写在 `backfill/<来源>.json`；
 - 回补完自动重新导出。往期文章的摘要可再用 `enrich --window-days 120 --max-per-run 1000 --max-seconds 1500` 补。
+- 服务器上手工回补 / 补全请与每日采集互斥：`sudo -u health-sources flock /var/lib/health-sources/.run.lock /opt/health-sources/.venv/bin/python -m health_sources …`
+  （`health-sources.service` 用同一把锁）。写入戳严格递增（HS-01），与推送并发也不会漏推。
 
 ```bash
 python -m health_sources --data-dir ./data backfill --only cdc_weekly --since 2026-01-01 --year 2026 --issues 28-43
@@ -151,6 +153,14 @@ status.json               # 每个来源的条数、最新日期、stale 数、�
 每个来源单独 try/except。某个来源失败时：它在库里的旧记录全部标为 `status=stale` 并照常导出，
 `status.json` 里记录错误；其他来源不受影响。下次抓取成功后自动恢复为 `ok`。
 ECDC 的 4 个子 feed 也是各自独立，坏一个只记 warning。
+
+- 整次采集有 18 分钟预算（`sources.yaml` 可设 `run.max_seconds`）：超了剩下的来源这次记失败（stale），导出和 `status.json` 照常写出；
+- `allow_empty` 只接受「合法的空 feed」，返回 HTML 等非 feed 内容算失败；
+- MMWR 下载跳转没解析出来的条目这次不入库（记 warning，下次再试），避免同一篇按 URL、按 DOI 各算一条；
+- 抓取成功但最新条目早于 90 天、收件箱超过 30 小时未更新，都记 warning；
+- `status.json` 的 `runs.<来源>.warnings` 是字符串数组（v0.4 及以前是 JSON 文本字符串；契约见 `contracts/status.schema.json`）。
+- 导出临时文件写在数据目录 `.tmp/`，`by-source/` 里只会有 `<来源>.jsonl`；导出期间持有 `.export.lock` 排他锁（下游只读导出用共享锁）。
+- `updated_at`（推送游标）是严格递增的写入戳：同一次运行里后提交的事务比 `now` 晚若干秒，格式不变。
 
 ## 运行
 
@@ -197,15 +207,19 @@ paho.org 拦截云服务器出口 IP（阿里云 403），GitHub 托管 runner �
 
 | 时间 | 在哪 | 任务 |
 |---|---|---|
-| 每天 10:30 | Actions `fetch-blocked.yml` | PAHO → hs 收件箱；NNDSS CSV → GHS 原始缓存 |
+| 每天 09:50 | 服务器 `fetch-blocked-dispatch.timer` → `gh-dispatch@fetch-blocked.yml` | `workflow_dispatch` 触发 `fetch-blocked.yml`：PAHO / TW CDC → hs 收件箱；NNDSS CSV → GHS 原始缓存（cron 09:30 只作兜底，实测中位晚 8.5 小时；当天派发已成功则跳过） |
+| 收件箱更新时 | 服务器 `health-sources-inbox.path` → `inbox-trigger` | 去抖、避开 10:45–11:00、不与正在跑的采集并发，启动一次 `health-sources.service`（成功后照常推送 / 刷新 GHS） |
 | 每天 11:00 | 服务器 `health-sources.timer` | hs 采集全部来源 |
 | 采集成功后 + 11:45/13:00 兜底 | 服务器 `hs-push@cdc` | 推公卫前沿 |
-| 每天 11:30 | 服务器 `ghs-events-refresh` | GHS 事件页数据 + 新鲜度 |
+| 采集成功后 + 每天 11:30 兜底 | 服务器 `ghs-events-refresh` | GHS 事件页数据 + 新鲜度（`health-sources.service.d/ghs-events.conf`） |
 | 周一、周四 12:00 | 服务器 `ghs-pipeline-refresh` | GHS 时间序列 |
-| 每天 13:40 | Actions `ghs-site.yml` | GHS 建站安装（数据/代码有变才建）+ 新鲜度监控（过期/失败 → 邮件给仓库所有者） |
+| GHS 刷新成功后 + 每天 15:40 兜底 | 服务器 `gh-dispatch@ghs-site.yml`（GHS 仓库 drop-in）/ Actions cron | GHS 建站安装（数据/代码有变才建）+ 新鲜度监控（读线上 `freshness.json`：`generated_at` 超过 30 小时或任一条目 `alert=true` → 邮件给仓库所有者） |
 | 周日 11:30 | 服务器 `hs-reconcile@cdc` | 与 CloudBase 对账 |
+| 每 3 小时 | Actions `hs-watchdog.yml` | 外部死人开关：服务器失联 / hs `status.json` 或 GHS `freshness.json` 的 `generated_at` 超过 30 小时 → 失败 + `ops-alert` issue + 邮件 |
+| 任一服务器单元失败 | `OnFailure=hs-alert@%n` → `gh-dispatch hs-alert.yml` → Actions `hs-alert.yml` | issue（label `ops-alert`）+ 邮件；部署见 `deploy/ALERTS.md` |
+| 每次 push / PR | Actions `tests.yml` | 单元测试（Python 3.10、3.12） |
 
-`ghs-site.yml` 用只读 deploy key 拉 GHS 私有仓库，只在定时/手动触发时运行（fork 的 PR 拿不到 secrets），构建日志不公开、
+`ghs-site.yml` 用只读 deploy key 拉 GHS 私有仓库，只在定时 / 手动 / 服务器派发时运行（fork 的 PR 拿不到 secrets），构建日志不公开、
 不上传产物和缓存；离开 runner 的只有本来就公开的网站文件。
 
 ## 安全
@@ -249,14 +263,23 @@ cat /var/lib/health-sources/status.json
 - **游标存在订阅方**：每次先问订阅方确认到哪（`cursor`），每批确认后才推进；失败就停，下次从订阅方游标续传。
 - **删除**：`tombstones` 表。停用来源（`purge_source`，reason=retired）、URL id 合并到 DOI id（merged）、换 id（rekeyed，
   新 id 的 `updated_at` 同时更新）都会留标记，按 `(deleted_at, id)` 游标推送；订阅方做软删除。删过又回来的条目标记作废。
-- **对账**：每周一次（`--reconcile`）发窗口内全部 `id + content_hash`，订阅方回缺失/不同的，这里补推（不动游标）；
-  订阅方把清单里没有、窗口内的条目标删除。
+- **单条上限**：超过订阅方上限（`max_record_bytes`，默认 16 KB）的记录只在推送载荷里截短 `authors`；仍放不下就跳过这一条、
+  游标照样越过它（`skippedOversize`）。请求体预算计入 deleted 墓碑与信封（≤ `max_body_bytes`）。
+- **逐条拒收**：订阅方对坏记录返回 `rejected:[{id, reason}]`，整批仍 ok、游标照常推进；拒收数进日志与心跳 `stats.rejected`。
+- **重试**：连接错误、5xx、429 对同一请求最多重试 3 次（指数退避 2/4/8 秒），每次重新生成时间戳与 nonce。
+- **心跳**：每次运行结束都发；`runStatus` 只有本轮把游标推到末尾时才是 `ok`，否则 `partial`；推送异常时发 `failed`（不带导出时间）。
+- **对账（reconcile v2）**：每周一次（`--reconcile`）。先问 `capabilities`；订阅方支持 `reconcile.idRange` 时，把窗口内
+  `id + content_hash` 清单按 id 升序切片（每片 ≤ `max_body_bytes − 1024`；第一片 `from=""`、最后一片 `to=null`、首尾相接），
+  每片带 `manifestAsOf`（生成清单前的库内最大 `updated_at`），订阅方只在本片区间内比较 / 软删除，且不删比 `manifestAsOf` 新的条目。
+  某片失败即停、非 0 退出。订阅方不支持分片时：清单放得进一个请求就走旧的单请求对账，放不下就**不发**并非 0 退出。
+  返回的缺失 / 不同条目在这里补推（不动游标）。
 - **通道**：线上用 `https-hmac`（CloudBase HTTP 路由 `/hs-ingest`，HMAC-SHA256 签 `时间戳.nonce.请求体`，时间差 ≤300 秒、nonce 一次性）；`tencent-scf-invoke`（CAM 子用户直接 Invoke）保留未用。
 - **触发**：`health-sources.service` 成功后 `OnSuccess=hs-push@cdc.service`（`deploy/health-sources.service.d/push-cdc.conf`），
   另有 `hs-push@.timer` 11:45、13:00 兜底；`hs-reconcile@.timer` 周日 11:30 对账。推送进程只读 SQLite（`mode=ro`）。
 - 预演（不联网、不需要密钥）：`python -m health_sources --data-dir ./data push --subscriber cdc --dry-run`
 
-以上单元**不随代码自动安装**；安装前 `health-sources.service` 完全不变。
+`deploy/install.sh` 会刷新这些单元模板；`push-cdc.conf` 与 `hs-push@cdc.timer` / `hs-reconcile@cdc.timer` 只在
+`/etc/health-sources/subscribers/cdc.toml` 存在时才安装 / 启用。
 
 ## 新增来源
 

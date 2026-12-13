@@ -183,7 +183,8 @@ class BackfillRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             http = FakeHttp({"https://weekly.chinacdc.cn/rss/2026_28.xml": fixture("cdc_weekly_2026_28.xml")})
             res = runner.run_backfill(ROOT / "sources.yaml", d, ["cdc_weekly"], "2026-01-01",
-                                      {"year": 2026, "issues": "28"}, http=http, sleep=NOSLEEP)
+                                      {"year": 2026, "issues": "28"}, http=http, sleep=NOSLEEP,
+                                      now=NOW)   # 固定「当前时间」：by-source 400 天窗口不随真实日期漂移
             self.assertEqual(res[0]["records"], 5)
             self.assertEqual(res[0]["new"], 5)
             self.assertTrue((Path(d) / "backfill" / "cdc_weekly.json").exists())
@@ -195,7 +196,8 @@ class BackfillRunTests(unittest.TestCase):
             self.assertNotIn("cdc_weekly", status["runs"])   # 回补不冒充每日采集状态
             # 再跑一次：全部 unchanged，不重复
             res2 = runner.run_backfill(ROOT / "sources.yaml", d, ["cdc_weekly"], "2026-01-01",
-                                       {"year": 2026, "issues": "28"}, http=http, sleep=NOSLEEP)
+                                       {"year": 2026, "issues": "28"}, http=http, sleep=NOSLEEP,
+                                      now=NOW)   # 固定「当前时间」：by-source 400 天窗口不随真实日期漂移
             self.assertEqual((res2[0]["new"], res2[0]["unchanged"]), (0, 5))
 
     def test_source_without_entry_is_skipped(self):
@@ -210,7 +212,7 @@ class BackfillRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             res = runner.run_backfill(ROOT / "sources.yaml", d, ["who_don", "plos_ntds"], "2026-08-01",
                                       http=FakeHttp({"https://api.plos.org/search": fixture("plos_search.json")}),
-                                      sleep=NOSLEEP)
+                                      sleep=NOSLEEP, now=NOW)
             by = {r["source"]: r for r in res}
             self.assertFalse(by["who_don"]["ok"])
             self.assertTrue(by["plos_ntds"]["ok"])

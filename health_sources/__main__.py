@@ -35,7 +35,8 @@ def main(argv: list[str] | None = None) -> int:
     pu = sub.add_parser("push", help="向下游订阅方增量推送（只读本库；游标存在订阅方）")
     pu.add_argument("--subscriber", required=True, help="订阅方名，对应 <config-dir>/<name>.toml")
     pu.add_argument("--config-dir", default="/etc/health-sources/subscribers")
-    pu.add_argument("--reconcile", action="store_true", help="对账：发窗口内 id+content_hash 清单，补推缺失/不同的")
+    pu.add_argument("--reconcile", action="store_true",
+                    help="对账：发窗口内 id+content_hash 清单（订阅方支持 reconcile.idRange 时按 id 区间分片），补推缺失/不同的")
     pu.add_argument("--dry-run", action="store_true", help="不联网，按空游标统计会推多少（不需要密钥）")
     sub.add_parser("validate", help="校验 latest.jsonl 每条记录")
     co = sub.add_parser("collect", help="只抓取+校验，写 JSONL 文件，不碰数据库（GitHub Actions 代抓被拦来源用）")
@@ -95,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
                     loaded = push_mod.load_subscriber(args.subscriber, args.config_dir)
                     sub.window_days, sub.batch_size = loaded.window_days, loaded.batch_size
                     sub.max_requests_per_run, sub.max_body_bytes = 10_000, loaded.max_body_bytes
+                    # 预演也要按订阅方白名单 / 丢弃字段 / 单条上限统计，否则会把不推的来源也算进去
+                    sub.allowed_sources, sub.drop_fields = loaded.allowed_sources, loaded.drop_fields
+                    sub.max_record_bytes = loaded.max_record_bytes
                 except FileNotFoundError:
                     sub.max_requests_per_run = 10_000
                 transport = push_mod.DryRunTransport()
@@ -111,7 +115,8 @@ def main(argv: list[str] | None = None) -> int:
             stats["calls"] = len(transport.calls)
             stats["maxBodyBytes"] = max((c["bytes"] for c in transport.calls), default=0)
         print(json.dumps(stats, ensure_ascii=False, indent=2))
-        return 0 if args.reconcile or stats.get("complete") else 1
+        # push：游标推到末尾才算成功；reconcile：所有分片都发完才算成功（订阅方不支持分片且清单放不下时也是失败，D1）
+        return 0 if stats.get("complete") else 1
     if args.cmd == "collect":
         import os
         from .adapters import ADAPTERS
