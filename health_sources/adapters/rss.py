@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import date, timedelta
 from pathlib import Path
 
 import feedparser
 
-from ..util import doi_from_url, normalize_doi, struct_time_to_iso
+from ..util import parse_iso, strip_html, doi_from_url, normalize_doi, struct_time_to_iso
 from .base import from_inbox, make_record
 
 
@@ -84,6 +85,53 @@ def _from_inbox(path: Path, cfg: dict) -> list[dict]:
     return from_inbox(path, cfg)
 
 
+def _recent_crossref(cfg: dict, http, now: str) -> list[dict]:
+    # backfill 也使用 RSS 解析器，在这里导入避免循环依赖。
+    from ..backfill import crossref_record
+
+    conf = cfg["backfill"]
+    end = date.fromisoformat(now[:10])
+    start = end - timedelta(days=28)
+    params = {"filter": f"from-pub-date:{start},until-pub-date:{end},type:journal-article",
+              "sort": "published", "order": "desc", "rows": str(cfg["max_items"])}
+    url = conf["url"].format(issn=conf["issn"])
+    data = http.get(url, params=params).json()["message"]
+    if data["total-results"] != len(data["items"]):
+        raise ValueError("incomplete Crossref window")
+    records = []
+    for item in data["items"]:
+        if conf["issn"] not in item.get("ISSN", []) or item.get("type") != "journal-article":
+            raise ValueError("unexpected Crossref journal or type")
+        rec = crossref_record(item, cfg, conf, now)
+        if not rec or not rec["doi"] or not rec["published_at"] or not str(start) <= rec["published_at"][:10] <= str(end):
+            raise ValueError("invalid Crossref metadata")
+        records.append(rec)
+    if not records or max(r["published_at"][:10] for r in records) < str(end - timedelta(days=14)):
+        raise ValueError("no recent Crossref articles")
+    return records
+
+
+def _public_events(payload: bytes, cfg: dict, now: str) -> list[dict]:
+    """ECDC 已把 CDTR 周报归档。每日事件的同一日期可有多个独立事件。"""
+    records = []
+    cards = re.split(r'<p\b[^>]*class="[^"]*\becdc-card__title\b[^"]*"[^>]*>', payload.decode("utf-8"))
+    for card in cards[1:]:
+        link = re.search(r'<a\b[^>]*href="(/en/public-health-events/[\w-]+/(\d{4}-\d{2}-\d{2}))"[^>]*>(.*?)</a>', card, re.S)
+        stamp = re.search(r'<time\b[^>]*datetime="([^"]+)"', card)
+        if not link:
+            continue
+        published = parse_iso(stamp[1]) if stamp else None
+        if not published or published[:10] != link[2] or published[:10] > now[:10] or not strip_html(link[3]):
+            raise ValueError("invalid ECDC event title/date")
+        rec = make_record(cfg, title=link[3], url="https://www.ecdc.europa.eu" + link[1],
+                          published_at=published, fetched_at=now, meta={"feed_url": cfg["public_events_url"]})
+        rec["keywords"] = ["Public health event"] + rec["keywords"][:5]
+        records.append(rec)
+    if not records:
+        raise ValueError("no ECDC event cards")
+    return records[:cfg["max_items"]]
+
+
 def fetch(cfg: dict, http, fetched_at: str) -> list[dict]:
     inbox = cfg.get("inbox")
     if inbox and not os.environ.get("HS_DIRECT_FETCH") and Path(inbox).exists():
@@ -97,6 +145,18 @@ def fetch(cfg: dict, http, fetched_at: str) -> list[dict]:
             records.extend(parse(payload, cfg, fetched_at, f.get("category")))
         except Exception as exc:  # 单个子 feed 失败不影响同来源其他 feed
             errors.append(f"{f['url']}: {exc}")
+    if url := cfg.get("public_events_url"):
+        try:
+            records.extend(_public_events(http.get(url).content, cfg, fetched_at))
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    if not records and cfg.get("fallback") == "crossref":
+        errors = errors or ["empty RSS feed"]
+        try:
+            records = _recent_crossref(cfg, http, fetched_at)
+        except Exception as exc:
+            raise RuntimeError(f"{'; '.join(errors)}; Crossref: {exc}") from exc
+        errors.append(f"Crossref fallback: {len(records)} articles")
     if errors and not records:
         raise RuntimeError("; ".join(errors))
     if errors:

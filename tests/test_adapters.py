@@ -69,7 +69,21 @@ class AdapterTests(unittest.TestCase):
         http = FakeHttp({cfg["feeds"][1]["url"]: fixture("ecdc_risk.xml")})
         recs = rss.fetch(cfg, http, NOW)
         self.assertEqual(len(recs), 2)
-        self.assertEqual(len(cfg["_warnings"]), 3)
+        self.assertEqual(len(cfg["_warnings"]), 4)
+        self.assertIn(cfg["public_events_url"], cfg["_warnings"][-1])
+
+    def test_ecdc_event_cards(self):
+        cfg = source_cfg("ecdc")
+        card = (b'<p class="ecdc-card__title h5"><a href="/en/public-health-events/2026-eip-00001/2026-10-23">'
+                b'Event &amp; update</a></p><time datetime="2026-10-23T12:00:00Z">23 October</time>')
+        recs = rss.fetch(cfg, FakeHttp({cfg["public_events_url"]: card}), NOW)
+        self.assertAllValid(recs)
+        self.assertEqual(recs[0]["title"], "Event & update")
+        self.assertEqual(recs[0]["feed_url"], cfg["public_events_url"])
+        self.assertEqual(recs[0]["keywords"][0], "Public health event")
+        for bad in (card.replace(b'23T', b'21T'), card.replace(b'/en/', b'https://example.org/en/'), b''):
+            with self.assertRaises(ValueError):
+                rss._public_events(bad, cfg, NOW)
 
     def test_plos_atom(self):
         recs = rss.parse(fixture("plos.xml"), source_cfg("plos_ntds"), NOW)

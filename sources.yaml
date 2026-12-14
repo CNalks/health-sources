@@ -52,6 +52,7 @@ sources:
     adapter: rss
     kind: article
     lang: en
+    fallback: crossref      # RSS 不可用时复用下方期刊注册信息，仅取近期正式文章
     url: "https://www.eurosurveillance.org/rss/content/eurosurveillance/latestarticles?fmt=rss"
     max_items: 50
     doi_from_url: true
@@ -100,7 +101,8 @@ sources:
       delay_seconds: 1.0
 
   - id: ecdc
-    name: "ECDC (CDTR / Risk assessment / Epidemiological update / News)"
+    name: "ECDC (Public health events / CDTR archive / Risk assessment / Epidemiological update / News)"
+    public_events_url: "https://www.ecdc.europa.eu/en/public-health-events"
     adapter: rss
     kind: news
     lang: en
