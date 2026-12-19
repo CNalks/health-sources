@@ -155,7 +155,8 @@ def official_excerpt(row, http):
         if len(jump.redirects) != 1:
             return None
         match = re.fullmatch(r"0\s*;\s*(?i:url)\s*=\s*(\S+)", jump.redirects[0].strip())
-        target = match and HKG.fullmatch(match[1])
+        # 部分同日官方跳转附固定字号参数。只去掉这一项，再严格匹配无查询串的原稿地址。
+        target = match and HKG.fullmatch(match[1].removesuffix("?fontSize=1"))
         day = when.astimezone(HKT).strftime("%Y%m%d")
         if not target or target[1] + target[2] != day or target[3] != day:
             return None

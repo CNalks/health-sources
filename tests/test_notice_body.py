@@ -116,3 +116,13 @@ class OfficialBodyTests(unittest.TestCase):
         for s in ("patient", "5000", "Visit the department"):
             self.assertNotIn(s, excerpt)
         self.assertLessEqual(len(excerpt), 1100)
+
+    def test_chp_removes_only_the_known_font_setting_before_download(self):
+        jump = JUMP.replace(INFO, INFO + "?fontSize=1")
+        http = Offline({H:jump, INFO:PRESS})
+        self.assertEqual(nb.official_excerpt(row(H), http), PARA + "Final sentence.")
+        self.assertEqual(http.calls, [H, INFO])
+        for suffix in ("?fontSize=1&next=x", "?fontSize=1#test", "?next=x?fontSize=1", "?fontSize=10"):
+            http = Offline({H: JUMP.replace(INFO, INFO + suffix)})
+            self.assertIsNone(nb.official_excerpt(row(H), http))
+            self.assertEqual(http.calls, [H])
