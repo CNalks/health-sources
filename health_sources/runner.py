@@ -28,6 +28,7 @@ except ImportError:       # pragma: no cover
 from . import enrich as enrich_mod
 from .adapters import ADAPTERS
 from .http import Http
+from .notice_body import fill_notices
 from . import tags as tagmod
 from .schema import validate
 from .store import Store
@@ -144,6 +145,8 @@ def collect_source(src: dict, http: Http, store: Store, now: str) -> dict:
         stale_days = _age_days(latest, now)
         if stale_days is not None and stale_days > float(src.get("stale_feed_days", STALE_FEED_DAYS)):
             warnings.append(f"newest item is {stale_days:.0f} days old (feed may have stopped updating)")
+        if src['id'] in ('ecdc', 'hk_chp'):
+            warnings.extend(fill_notices(deduped, store, http, now))
         stats = store.upsert(deduped, now)
         store.mark_source_ok(src["id"], now, len(deduped), warnings)
         log.info("%s ok: %d records (new %d, updated %d), invalid %d, latest %s",
