@@ -313,3 +313,9 @@ cat /var/lib/health-sources/status.json
 
 数值/时间序列仍不进本库。
 
+
+### NLM PMC 开放期刊候选
+
+`python -m health_sources --config sources.nlm.yaml --data-dir /var/lib/cdc-ingest/nlm-hs run --no-enrich`
+
+独立数据目录仅用于候选，勿与主库共用。通过 NLM E-utilities 按最近 28 个自然日收录时间检索 PLOS Global Public Health。按文章在线发表日归周，排除更正、撤稿、无确定日期和不符合 DOI 前缀的条目。只提供题录和原刊链接，后续采用仍须逐篇确认当前版本、授权和全文。默认订阅、入库推送与已发布稿件均不改变。
