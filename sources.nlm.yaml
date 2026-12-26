@@ -3,6 +3,8 @@ defaults:
   timeout: 20
   retries: 1
   user_agent: "health-sources/0.4 (+https://github.com/CNalks/health-sources)"
+enrich:
+  enabled: false
 sources:
   - id: plos_gph
     name: "PLOS Global Public Health"
